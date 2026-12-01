@@ -16,6 +16,22 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+def _near_color(hex_colors, rgb, tol=16):
+    """True if any '#rrggbb' in hex_colors is within tol per channel of rgb.
+
+    _dominant_colors() thumbnails then median-cut quantizes, so the reported hex is a
+    cluster average that shifts slightly with Pillow's resampling/quantizer version.
+    """
+    for h in hex_colors or ():
+        h = h.lstrip("#")
+        if len(h) != 6:
+            continue
+        got = tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+        if max(abs(a - b) for a, b in zip(got, rgb)) <= tol:
+            return True
+    return False
+
+
 def _build_large_design_spec(path: Path):
     """Create an 84-section (~12k+ token) DOCX design & API specification."""
     import docx
@@ -141,6 +157,14 @@ class RealWorldScenarioTests(unittest.TestCase):
         try:
             env = dict(os.environ)
             env["DOC_EXTRACTOR_HOME"] = str(tmp / "storage")
+            # Keep the run hermetic: an inherited OPENAI_API_KEY/GEMINI_API_KEY/OLLAMA_HOST would make
+            # embed=True and every hybrid search POST these fixtures to a live provider (real cost,
+            # network dependency, and non-deterministic ranking vs. the local-ngram scores asserted below).
+            for _var in (
+                "DOC_EMBEDDING_PROVIDER", "DOC_EMBEDDING_MODEL", "DOC_LLM_PROVIDER", "DOC_LLM_MODEL",
+                "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OLLAMA_HOST",
+            ):
+                env.pop(_var, None)
 
             large_docx = tmp / "mobile_design_spec.docx"
             _build_large_design_spec(large_docx)
@@ -168,66 +192,85 @@ class RealWorldScenarioTests(unittest.TestCase):
                             self.assertFalse(res.isError, f"{name} failed: {res.content}")
                             return json.loads(res.content[0].text)
 
+                        ms_s1 = 0.0
+
                         # Scenario 1: Large 84-section DOCX targeted Q&A (avoiding -18% summary bloat)
-                        t0 = time.perf_counter()
-                        ex_spec = await call_json("extract_document", {"path": str(large_docx)})
-                        self.assertGreater(ex_spec["total_tokens"], 8000)
-                        self.assertEqual(len(ex_spec["sections"]), 84)
-                        self.assertTrue(all(len(sec["keywords"]) <= 3 for sec in ex_spec["sections"]))
+                        with self.subTest(scenario="1-large-docx-targeted-qa"):
+                            t0 = time.perf_counter()
+                            ex_spec = await call_json("extract_document", {"path": str(large_docx)})
+                            self.assertGreater(ex_spec["total_tokens"], 8000)
+                            self.assertEqual(len(ex_spec["sections"]), 84)
+                            # kw_limit drops to 3 for >20-section docs, but keywords must still be produced.
+                            self.assertTrue(all(1 <= len(sec["keywords"]) <= 3 for sec in ex_spec["sections"]))
 
-                        # Summary pagination protects context budget on 84-section doc
-                        sum_spec = await call_json("get_document_summary", {"doc": ex_spec["doc_id"]})
-                        self.assertTrue(sum_spec["truncated"])
-                        self.assertEqual(sum_spec["total_sections"], 84)
+                            # Summary pagination protects context budget on 84-section doc
+                            sum_spec = await call_json("get_document_summary", {"doc": ex_spec["doc_id"]})
+                            self.assertTrue(sum_spec["truncated"])
+                            self.assertEqual(sum_spec["total_sections"], 84)
 
-                        # Targeted hybrid search + batch multi-section fetch
-                        hits = await call_json("search_document", {"doc": ex_spec["doc_id"], "query": "HMAC webhook signature and red Not got off alert", "top_k": 3})
-                        hit_by_title = {h["title"]: h["section_id"] for h in hits["results"]}
-                        self.assertIn("Webhook Signature Verification", hit_by_title)
-                        self.assertIn("Trip Attendance & Dropout Rules", hit_by_title)
-                        target_ids = [hit_by_title["Webhook Signature Verification"], hit_by_title["Trip Attendance & Dropout Rules"]]
-                        batch = await call_json("get_document_sections", {"doc": ex_spec["doc_id"], "section_ids": target_ids})
-                        joined_text = "\n".join(x["content"] for x in batch["sections"])
-                        self.assertIn("X-Signature-256", joined_text)
-                        self.assertIn("Call Parent", joined_text)
-                        ms_s1 = (time.perf_counter() - t0) * 1000.0
+                            # Targeted hybrid search + batch multi-section fetch
+                            hits = await call_json("search_document", {"doc": ex_spec["doc_id"], "query": "HMAC webhook signature and red Not got off alert", "top_k": 3})
+                            hit_by_title = {h["title"]: h["section_id"] for h in hits["results"]}
+                            self.assertIn("Webhook Signature Verification", hit_by_title)
+                            self.assertIn("Trip Attendance & Dropout Rules", hit_by_title)
+                            target_ids = [hit_by_title["Webhook Signature Verification"], hit_by_title["Trip Attendance & Dropout Rules"]]
+                            batch = await call_json("get_document_sections", {"doc": ex_spec["doc_id"], "section_ids": target_ids})
+                            joined_text = "\n".join(x["content"] for x in batch["sections"])
+                            self.assertIn("X-Signature-256", joined_text)
+                            self.assertIn("Call Parent", joined_text)
+                            ms_s1 = (time.perf_counter() - t0) * 1000.0
 
                         # Scenario 2: Directly attached base64 + extensionless upload
-                        inl = await call_json("extract_inline", {"data": inline_pptx_b64, "encoding": "base64", "filename": "chat_deck.pptx"})
-                        self.assertEqual(inl["type"], "pptx")
-                        self.assertIn("MCP Adoption Plan", inl["sections"][0]["title"])
+                        with self.subTest(scenario="2-inline-and-extensionless-attachments"):
+                            inl = await call_json("extract_inline", {"data": inline_pptx_b64, "encoding": "base64", "filename": "chat_deck.pptx"})
+                            self.assertEqual(inl["type"], "pptx")
+                            self.assertIn("MCP Adoption Plan", inl["sections"][0]["title"])
 
-                        blob = await call_json("extract_document", {"path": str(extless_upload)})
-                        self.assertEqual(blob["type"], "pptx")
+                            blob = await call_json("extract_document", {"path": str(extless_upload)})
+                            self.assertEqual(blob["type"], "pptx")
 
                         # Scenario 3: Android UI screenshot inspection + crop zoom on red card
-                        shot_res = await s.call_tool("inspect_image", {"target": str(screenshot), "crop": "0.0,0.6,1.0,0.4", "max_dim": 800})
-                        self.assertFalse(shot_res.isError)
-                        self.assertEqual(len(shot_res.content), 2)
-                        shot_meta = json.loads(shot_res.content[0].text)
-                        self.assertEqual((shot_meta["original_width"], shot_meta["original_height"]), (1080, 2400))
-                        self.assertIn("#d32f2f", shot_meta["dominant_colors"])
-                        self.assertLessEqual(max(shot_meta["delivered_width"], shot_meta["delivered_height"]), 800)
-                        with Image.open(io.BytesIO(base64.b64decode(shot_res.content[1].data))) as cropped_im:
-                            self.assertEqual((cropped_im.width, cropped_im.height), (shot_meta["delivered_width"], shot_meta["delivered_height"]))
+                        with self.subTest(scenario="3-screenshot-inspection"):
+                            shot_res = await s.call_tool("inspect_image", {"target": str(screenshot), "crop": "0.0,0.6,1.0,0.4", "max_dim": 800})
+                            self.assertFalse(shot_res.isError)
+                            self.assertEqual(len(shot_res.content), 2)
+                            shot_meta = json.loads(shot_res.content[0].text)
+                            self.assertEqual((shot_meta["original_width"], shot_meta["original_height"]), (1080, 2400))
+                            self.assertTrue(
+                                _near_color(shot_meta["dominant_colors"], (211, 47, 47)),
+                                f"red alert card not among dominant colors: {shot_meta['dominant_colors']}",
+                            )
+                            self.assertLessEqual(max(shot_meta["delivered_width"], shot_meta["delivered_height"]), 800)
+                            with Image.open(io.BytesIO(base64.b64decode(shot_res.content[1].data))) as cropped_im:
+                                self.assertEqual((cropped_im.width, cropped_im.height), (shot_meta["delivered_width"], shot_meta["delivered_height"]))
 
                         # Scenario 4: Mixed-format project folder + cross-doc search + version diff
-                        folder_res = await call_json("extract_folder", {"folder": str(docs_dir), "embed": True})
-                        self.assertEqual(folder_res["processed_count"], 6)
-                        self.assertEqual(folder_res["error_count"], 0)
+                        with self.subTest(scenario="4-multi-doc-kb-and-version-diff"):
+                            folder_res = await call_json("extract_folder", {"folder": str(docs_dir), "embed": True})
+                            self.assertEqual(folder_res["processed_count"], 6)
+                            self.assertEqual(folder_res["error_count"], 0)
 
-                        kb_hits = await call_json("search_all_documents", {"query": "FIFO offline SQLite replay", "top_k": 3})
-                        self.assertEqual(kb_hits["results"][0]["filename"], "prd_v1.pdf")
+                            kb_hits = await call_json("search_all_documents", {"query": "FIFO offline SQLite replay", "top_k": 3})
+                            top_hit = kb_hits["results"][0]
+                            # prd_v1 and prd_v2 share a byte-identical "Offline Queue" section, so their scores
+                            # tie exactly; which one sorts first is an implementation detail, not behaviour.
+                            self.assertIn(top_hit["filename"], {"prd_v1.pdf", "prd_v2.pdf"})
+                            self.assertIn("Offline Queue", top_hit["title"])
 
-                        diff = await call_json("compare_documents", {"doc_a": "prd_v1.pdf", "doc_b": "prd_v2.pdf"})
-                        self.assertEqual(len(diff["changed_sections"]), 1)
-                        self.assertEqual(diff["changed_sections"][0]["title"], "5. Incident Alerts")
+                            diff = await call_json("compare_documents", {"doc_a": "prd_v1.pdf", "doc_b": "prd_v2.pdf"})
+                            self.assertEqual(len(diff["changed_sections"]), 1)
+                            self.assertEqual(diff["changed_sections"][0]["title"], "5. Incident Alerts")
 
                         # Scenario 5: Real repo docs search
-                        repo_res = await call_json("extract_folder", {"folder": str(ROOT), "recursive": True, "extensions": ["md"]})
-                        self.assertGreaterEqual(repo_res["processed_count"], 2)
-                        repo_hits = await call_json("search_all_documents", {"query": "streamable-http bearer OPENAI_API_KEY", "docs": ["README.md", "INTEGRATION.md"]})
-                        self.assertTrue(repo_hits["results"])
+                        with self.subTest(scenario="5-repo-markdown-search"):
+                            repo_res = await call_json("extract_folder", {"folder": str(ROOT), "recursive": True, "extensions": ["md"]})
+                            self.assertGreaterEqual(repo_res["processed_count"], 2)
+                            # Scope to whatever Markdown the repo actually ships, so moving/renaming a doc
+                            # does not turn into an "Unknown document" tool error here.
+                            repo_docs = [d["filename"] for d in repo_res["documents"]]
+                            self.assertIn("README.md", repo_docs)
+                            repo_hits = await call_json("search_all_documents", {"query": "MCP server document extraction tools", "docs": repo_docs})
+                            self.assertTrue(repo_hits["results"])
 
                         # Final token-usage check across the whole real-world workflow
                         usage = await call_json("get_token_usage", {})

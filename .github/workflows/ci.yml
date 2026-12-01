@@ -43,5 +43,8 @@ jobs:
       - name: Run unit tests
         run: python -u -m unittest tests/test_unit.py -v
 
+      - name: Run real-world MCP scenario tests
+        run: python -u -m unittest tests/test_real_world.py -v
+
       - name: Run MCP stdio smoke test
         run: python -u tests/smoke_test.py
