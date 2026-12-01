@@ -306,6 +306,20 @@ Example Antigravity / remote client config:
 }
 ```
 
+### Docker Container (HTTP or `stdio`)
+
+The bundled `Dockerfile` includes Python 3.12, `tesseract-ocr`, and `tiktoken`:
+
+```bash
+docker build -t document-context-mcp .
+
+# Streamable HTTP mode (default in container)
+docker run -p 8000:8000 -v /path/to/docs:/docs:ro -v doc_cache:/data document-context-mcp
+
+# Or stdio mode for local MCP clients
+docker run -i --rm -e MCP_TRANSPORT=stdio -v /path/to/docs:/docs:ro document-context-mcp
+```
+
 ---
 
 ## 4. Environment Variables & OCR Setup

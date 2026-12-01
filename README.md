@@ -129,3 +129,19 @@ CLI options: `--transport {stdio,streamable-http,sse}`, `--host`, `--port`, `--p
 - **Token-usage measurement**:
   - Uses `tiktoken` (`cl100k_base`) if installed (`pip install -e ".[tokens]"`), otherwise falls back to a deterministic local BPE estimator.
 - **Tesseract path override**: Set `TESSERACT_CMD` if `tesseract` is outside `PATH`.
+
+---
+
+## Docker (Includes Tesseract OCR & `tiktoken`)
+
+```bash
+docker build -t document-context-mcp .
+# Streamable HTTP on http://127.0.0.1:8000/mcp
+docker run -p 8000:8000 -v /path/to/docs:/docs:ro -v doc_cache:/data document-context-mcp
+```
+
+---
+
+## License
+
+[MIT](LICENSE)

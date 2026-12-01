@@ -7,7 +7,15 @@ name = "document-context-mcp"
 version = "0.1.0"
 description = "Progressive 3-level document extraction and search MCP server for AI coding agents"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "mcp>=1.2,<2",
     "httpx",
@@ -21,6 +29,10 @@ dependencies = [
 
 [project.optional-dependencies]
 tokens = ["tiktoken"]
+
+[project.urls]
+Homepage = "https://github.com/ganeshsankar-v-tz/document-context-mcp"
+Repository = "https://github.com/ganeshsankar-v-tz/document-context-mcp"
 
 [project.scripts]
 document-context-mcp = "server:main"
