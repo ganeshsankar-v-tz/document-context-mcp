@@ -1,37 +1,112 @@
-# AI Document Context Extractor (MCP server)
+# Document Context MCP (`document-context-mcp`)
 
-Extract a file once, cache it by hash, and give the AI only the sections it needs.
+An MCP (Model Context Protocol) server that gives AI coding agents **progressive 3-level document reading** across PDF, Word, Excel, PowerPoint, images, CSV, JSON, Markdown, and plain text files.
 
-## Setup
-    pip install -r requirements.txt
-    python tests/smoke_test.py        # optional end-to-end check
+Instead of dumping an entire document into the LLM context window, the server extracts a file once, caches it by SHA-256 hash, and lets the agent retrieve only the outline, search hits, summaries, or exact sections/pages it needs.
 
-OCR for images and scanned PDFs needs the Tesseract binary (e.g. `sudo apt install tesseract-ocr`).
-Without it, images are still registered and the tool tells the AI to use the original image for vision.
+---
 
-## Connect to an MCP client (Claude Desktop / Claude Code / Cursor)
-    {
-      "mcpServers": {
-        "document-context": {
-          "command": "python",
-          "args": ["/absolute/path/to/ai-document-extractor/server.py"]
-        }
-      }
+## Supported Formats
+
+| Category | Extensions | Notes |
+|---|---|---|
+| PDF | `.pdf` | TOC-aware + font/numbering sectioning, Markdown table extraction, OCR fallback for scanned pages |
+| Word | `.docx` | Headings (`Title`, `Heading 1..9`), paragraphs, Markdown tables with merged-cell deduplication |
+| Spreadsheets | `.xlsx`, `.xlsm`, `.csv` | Sheet/CSV Markdown tables (capped at `1000` rows per sheet/CSV with truncation notes) |
+| Presentations | `.pptx` | Slide titles, text shapes, tables, speaker notes (1 slide = 1 page) |
+| Images | `.png`, `.jpg`, `.jpeg`, `.bmp`, `.tiff`, `.tif`, `.webp` | OCR via Tesseract when installed; otherwise guides the AI agent to inspect the image with vision |
+| Text / Data | `.md`, `.txt`, `.json` | Code-fence-aware Markdown headings, pretty-printed JSON (UTF-8 / UTF-8 BOM) |
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/ganeshsankar-v-tz/document-context-mcp.git
+cd document-context-mcp
+pip install -r requirements.txt
+```
+
+Or install as a package (exposes the `document-context-mcp` command):
+
+```bash
+pip install -e .
+```
+
+Run tests:
+
+```bash
+python -m unittest tests/test_unit.py -v
+python tests/smoke_test.py
+```
+
+### Optional OCR Setup (Tesseract)
+
+OCR for images and scanned PDFs uses `pytesseract` with the system `tesseract` binary:
+- **macOS**: `brew install tesseract`
+- **Ubuntu / Debian**: `sudo apt install tesseract-ocr`
+- **Windows**: `winget install UB-Mannheim.TesseractOCR` (or set `TESSERACT_CMD` to `tesseract.exe`)
+
+Without Tesseract, digital files still extract normally and image/scanned-page results include a note advising the agent to use vision on the original file.
+
+---
+
+## Connect to AI Agents
+
+Works with **Antigravity (`agy` / IDE)**, **Claude Desktop**, **Claude Code**, **Cursor**, **VS Code / GitHub Copilot**, **Windsurf**, **Cline / Roo Code**, **OpenAI Codex CLI**, **Gemini CLI**, **OpenCode**, **Zed**, and any Streamable HTTP MCP client.
+
+See the full **[Multi-Agent Integration Guide](docs/INTEGRATION.md)** for ready-to-copy configurations for each client.
+
+### Minimal `stdio` Config (Claude Desktop / Cursor / Antigravity / Windsurf)
+
+```json
+{
+  "mcpServers": {
+    "document-context": {
+      "command": "python",
+      "args": ["/absolute/path/to/document-context-mcp/server.py"]
     }
-Claude Code: `claude mcp add document-context -- python /absolute/path/to/server.py`
+  }
+}
+```
+
+> **Windows tip:** Point `"command"` to your full `python.exe` path (from `python -c "import sys; print(sys.executable)"`) rather than the `WindowsApps\python.exe` store shim.
+
+### Streamable HTTP / Remote Mode
+
+```bash
+python server.py --transport streamable-http --host 127.0.0.1 --port 8000
+# Endpoint: http://127.0.0.1:8000/mcp
+```
+
+CLI options: `--transport {stdio,streamable-http,sse}`, `--host`, `--port`, `--path`, `--stateless` (also configurable via `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_PATH`).
+
+---
 
 ## Tools
-| Tool | Level | Purpose |
-|---|---|---|
-| extract_document | 1 | Extract + cache; returns section names, pages, keywords |
-| get_document_summary | 2 | Short summaries (all sections or one) |
-| search_document | 2 | BM25 keyword search; returns ids + snippets |
-| get_document_section | 3 | Full text of one section |
-| get_document_page | 3 | One page / slide / sheet |
-| compare_documents | - | Added / removed / changed sections between versions |
-| list_documents | - | Cached documents |
 
-Cache lives in `storage/extracted/` (override with env `DOC_EXTRACTOR_HOME`). A changed file gets a new doc_id automatically.
+| Tool | Level | Purpose | Key Parameters |
+|---|---|---|---|
+| `extract_document` | 1 | Extract + cache by SHA-256 hash; return section outline, pages, keywords, notes | `path` (path or `file://` URI), `force=False` |
+| `get_document_summary` | 2 | Short extractive summaries (whole doc or one section) | `doc`, `section_id=""` |
+| `search_document` | 2 | BM25 keyword search returning ranked section IDs and snippets | `doc`, `query`, `top_k=5` |
+| `get_document_section` | 3 | Full text of one section (by ID or title), paginated | `doc`, `section_id`, `max_chars=6000`, `offset=0` |
+| `get_document_page` | 3 | Text of one page / slide / sheet (1-based), paginated | `doc`, `page`, `max_chars=6000`, `offset=0` |
+| `compare_documents` | — | Added, removed, and changed sections with line diffs | `doc_a`, `doc_b` |
+| `list_documents` | — | List cached documents (`count` and `documents`) | — |
 
-## Next stages (from the proposal)
-Semantic search with embeddings, AI-written summaries, token-usage measurement.
+---
+
+## Configuration & Caching
+
+- **Cache directory**: Defaults to `storage/extracted/` when running from a repo checkout, or `~/.cache/document-context-mcp/extracted/` when installed as a package. Override with `DOC_EXTRACTOR_HOME`.
+- **Automatic invalidation**: Document IDs include an 8-character SHA-256 prefix (`<slug>-<hash8>`), so modifying a file automatically creates a fresh cache entry.
+- **Tesseract path override**: Set `TESSERACT_CMD` if `tesseract` is outside `PATH`.
+
+---
+
+## Next Stages
+
+- Semantic search with embeddings
+- AI-written section summaries
+- Token-usage measurement

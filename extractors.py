@@ -3,7 +3,9 @@ import contextlib
 import csv
 import io
 import json
+import os
 import re
+import shutil
 import sys
 from collections import Counter
 from pathlib import Path
@@ -39,16 +41,32 @@ def _md_table(rows):
     return "\n".join(out)
 
 
+def _clean_text(text):
+    """Ensure extracted text contains only valid UTF-8 characters (strip lone surrogates)."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def _ocr(img):
     try:
         import pytesseract
-        return pytesseract.image_to_string(img).strip()
+        cmd = os.environ.get("TESSERACT_CMD")
+        if cmd:
+            pytesseract.pytesseract.tesseract_cmd = cmd
+        elif shutil.which(pytesseract.pytesseract.tesseract_cmd) is None:
+            for candidate in (
+                r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+            ):
+                if os.path.isfile(candidate):
+                    pytesseract.pytesseract.tesseract_cmd = candidate
+                    break
+        return _clean_text(pytesseract.image_to_string(img).strip())
     except Exception:
         return None
 
 
 def _b(kind, text, page=None, level=1):
-    return {"kind": kind, "text": text, "page": page, "level": level}
+    return {"kind": kind, "text": _clean_text(text), "page": page, "level": level}
 
 
 def _norm_heading(text):
@@ -66,6 +84,8 @@ def _pdf(path):
     from PIL import Image
 
     with pymupdf.open(path) as doc:
+        if doc.needs_pass:
+            raise ValueError(f"PDF is password-protected/encrypted and cannot be extracted without a password: {Path(path).name}")
         toc_by_page = {}
         for lvl, title, pg in doc.get_toc():
             clean = title.strip()
@@ -309,5 +329,9 @@ def extract_file(path):
         raise ValueError(f"Unsupported file type '{ext}'. Supported: {', '.join(sorted(HANDLERS))}")
     with contextlib.redirect_stdout(sys.stderr):
         out = HANDLERS[ext](str(path))
+    out["blocks"] = [{**b, "text": _clean_text(b["text"])} for b in out["blocks"]]
+    out["pages"] = {k: _clean_text(v) for k, v in out["pages"].items()}
+    out["notes"] = [_clean_text(n) for n in out["notes"]]
+    out["metadata"] = {k: (_clean_text(v) if isinstance(v, str) else v) for k, v in out["metadata"].items()}
     out["metadata"]["type"] = ext.lstrip(".")
     return out

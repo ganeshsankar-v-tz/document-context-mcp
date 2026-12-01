@@ -1,9 +1,12 @@
 """Unit tests covering extraction, mocked OCR, sectioning, search, comparison, store, server, and MCP stdio."""
 import asyncio
+import concurrent.futures
 import contextlib
 import io
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -311,6 +314,130 @@ class ExtractorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             extractors.extract_file(bad)
 
+    def test_pdf_encrypted_and_corrupt_files(self):
+        import pymupdf
+
+        enc_pdf = self.tmp / "encrypted.pdf"
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((72, 72), "Confidential")
+            doc.save(enc_pdf, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="secret", owner_pw="owner")
+        with self.assertRaises(ValueError) as ctx:
+            extractors.extract_file(enc_pdf)
+        self.assertIn("password-protected", str(ctx.exception))
+
+        corrupt_pdf = self.tmp / "bad.pdf"
+        corrupt_pdf.write_bytes(b"not a pdf")
+        with self.assertRaises(Exception):
+            extractors.extract_file(corrupt_pdf)
+
+        corrupt_docx = self.tmp / "bad.docx"
+        corrupt_docx.write_bytes(b"not a zip")
+        with self.assertRaises(Exception):
+            extractors.extract_file(corrupt_docx)
+
+        bad_json = self.tmp / "bad.json"
+        bad_json.write_text("{broken json", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            extractors.extract_file(bad_json)
+
+    def test_pdf_multilevel_toc_and_period_lines_not_headings(self):
+        import pymupdf
+
+        toc_pdf = self.tmp / "multi_toc.pdf"
+        with pymupdf.open() as doc:
+            p = doc.new_page()
+            p.insert_text((72, 72), "Chapter 1", fontsize=16)
+            p.insert_text((72, 100), "Chapter intro.", fontsize=11)
+            p.insert_text((72, 130), "Section 1.1", fontsize=13)
+            p.insert_text((72, 155), "Section body.", fontsize=11)
+            doc.set_toc([[1, "Chapter 1", 1], [2, "Section 1.1", 1], [1, "Bad Page", -1], [1, "   ", 1]])
+            doc.save(toc_pdf)
+        secs = processing.sectionize(extractors.extract_file(toc_pdf)["blocks"])
+        self.assertEqual([(s["title"], s["level"]) for s in secs], [("Chapter 1", 1), ("Section 1.1", 2)])
+
+        heur_pdf = self.tmp / "period_heading.pdf"
+        with pymupdf.open() as doc:
+            p = doc.new_page()
+            p.insert_text((72, 72), "Large Sentence Ending With Period.", fontsize=18)
+            p.insert_text((72, 100), "Regular body text.", fontsize=11)
+            p.insert_text((72, 120), "More regular body text.", fontsize=11)
+            doc.save(heur_pdf)
+        secs_p = processing.sectionize(extractors.extract_file(heur_pdf)["blocks"])
+        self.assertEqual(secs_p[0]["title"], "Introduction")
+
+    def test_csv_bom_embedded_newlines_quotes_and_ragged_rows(self):
+        csv_path = self.tmp / "complex.csv"
+        raw = '\ufeffname,notes\r\n"Alice","line1\nline2"\r\nBob,simple,extra1,extra2\r\n'
+        csv_path.write_bytes(raw.encode("utf-8"))
+        res = extractors.extract_file(csv_path)
+        md = res["pages"][1]
+        self.assertIn("| name | notes |  |  |", md)
+        self.assertIn("line1 line2", md)
+        self.assertIn("| Bob | simple | extra1 | extra2 |", md)
+
+    def test_xlsx_types_uncached_formula_and_sparse_rows(self):
+        import datetime
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Mixed"
+        ws.append(["count", "flag", "date", "formula"])
+        ws.append([None, None, None, None])  # sparse empty row skipped
+        ws.append([7, True, datetime.date(2026, 12, 1), "=1+1"])
+        xlsx_path = self.tmp / "mixed.xlsx"
+        wb.save(xlsx_path)
+        wb.close()
+
+        res = extractors.extract_file(xlsx_path)
+        md = res["pages"][1]
+        self.assertIn("| 7 | True | 2026-12-01 00:00:00 |  |", md)
+        self.assertEqual(len(md.splitlines()), 4)  # header + H1 + separator + 1 data row
+
+    def test_docx_vertical_merged_cells_and_interleaved_order(self):
+        import docx
+
+        doc = docx.Document()
+        doc.add_heading("Deployment", 1)
+        doc.add_paragraph("Before table.")
+        tbl = doc.add_table(rows=2, cols=2)
+        tbl.cell(0, 0).merge(tbl.cell(1, 0))
+        tbl.cell(0, 0).text = "Region"
+        tbl.cell(0, 1).text = "us-east"
+        tbl.cell(1, 1).text = "eu-west"
+        doc.add_paragraph("After table.")
+        p = self.tmp / "vmerge.docx"
+        doc.save(p)
+
+        res = extractors.extract_file(p)
+        content = processing.sectionize(res["blocks"])[0]["content"]
+        self.assertEqual(content.count("Region"), 1)
+        self.assertLess(content.index("Before table."), content.index("| Region |"))
+        self.assertLess(content.index("eu-west"), content.index("After table."))
+
+    def test_text_invalid_utf8_bytes_recovered(self):
+        bad_txt = self.tmp / "latin1.txt"
+        bad_txt.write_bytes(b"Header\nInvalid bytes: \xff\xfe end.")
+        res = extractors.extract_file(bad_txt)
+        self.assertIn("Invalid bytes:", res["blocks"][1]["text"])
+
+    def test_ocr_tesseract_cmd_env_and_failure_fallback(self):
+        from PIL import Image
+
+        fake_pytesseract = mock.MagicMock()
+        fake_pytesseract.pytesseract.tesseract_cmd = "tesseract"
+        fake_pytesseract.image_to_string.return_value = " OCR Result \n"
+        with Image.new("RGB", (20, 20), color="white") as im:
+            with mock.patch.dict(os.environ, {"TESSERACT_CMD": "/custom/bin/tesseract"}):
+                with mock.patch.dict(sys.modules, {"pytesseract": fake_pytesseract}):
+                    out = extractors._ocr(im)
+            self.assertEqual(out, "OCR Result")
+            self.assertEqual(fake_pytesseract.pytesseract.tesseract_cmd, "/custom/bin/tesseract")
+
+            fake_pytesseract.image_to_string.side_effect = RuntimeError("tesseract missing")
+            with mock.patch.dict(sys.modules, {"pytesseract": fake_pytesseract}):
+                self.assertIsNone(extractors._ocr(im))
+
 
 class ProcessingTests(unittest.TestCase):
     def test_unstructured_chunking_preserves_per_chunk_pages(self):
@@ -324,6 +451,52 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(secs[0]["pages"], [1])
         self.assertEqual(secs[1]["pages"], [2])
         self.assertEqual(secs[2]["pages"], [3])
+
+    def test_sectionize_empty_blocks_empty_headings_and_multiline_fallback(self):
+        self.assertEqual(processing.sectionize([]), [])
+        secs_empty_h = processing.sectionize([
+            {"kind": "heading", "text": "Empty Header", "page": 1, "level": 1},
+            {"kind": "heading", "text": "Next Header", "page": 1, "level": 1},
+            {"kind": "text", "text": "Body", "page": 1, "level": 1},
+        ])
+        self.assertEqual([s["title"] for s in secs_empty_h], ["Empty Header", "Next Header"])
+        self.assertEqual(secs_empty_h[0]["content"], "")
+
+        multi_blocks = [
+            {"kind": "text", "text": ("Line1 " * 10) + "\n" + ("Line2 " * 10), "page": 1, "level": 1},
+            {"kind": "text", "text": ("Line3 " * 10), "page": 2, "level": 1},
+        ]
+        parts = processing.sectionize(multi_blocks, chunk_chars=70)
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertEqual(parts[0]["pages"], [1])
+        self.assertIn(2, parts[-1]["pages"])
+
+    def test_keywords_and_search_title_boost_top_k_and_regex_chars(self):
+        kw = processing.keywords("The 2026 API gateway handles gateway routing, authentication, and 12345 retries.")
+        self.assertEqual(kw[0], "gateway")
+        self.assertNotIn("2026", kw)
+        self.assertNotIn("12345", kw)
+        self.assertNotIn("api", kw)
+
+        secs = [
+            {"id": "s1", "title": "Misc", "pages": [1], "content": "Details about oauth tokens."},
+            {"id": "s2", "title": "OAuth Tokens", "pages": [2], "content": "Tokens expire after 1 hour."},
+            {"id": "s3", "title": "Special", "pages": [3], "content": "Supports c++ [v2] (beta)? syntax."},
+        ]
+        hits = processing.search(secs, "oauth", top_k=1)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["section_id"], "s2")
+        regex_hits = processing.search(secs, "c++ [v2] (beta)?")
+        self.assertEqual(regex_hits[0]["section_id"], "s3")
+
+    def test_compare_identical_and_punctuation_normalized_titles(self):
+        a = [{"id": "s1", "title": "1. Auth Spec!", "content": "Exact same text"}]
+        b = [{"id": "s1", "title": "1 Auth Spec", "content": "Exact same text"}]
+        diff = processing.compare(a, b)
+        self.assertEqual(diff["added_sections"], [])
+        self.assertEqual(diff["removed_sections"], [])
+        self.assertEqual(diff["changed_sections"], [])
+        self.assertEqual(diff["unchanged_count"], 1)
 
     def test_compare_duplicate_titles_added_removed_and_diff_truncation(self):
         a = [
@@ -538,6 +711,280 @@ class StoreAndServerTests(unittest.TestCase):
                     self.assertEqual(r_txt["type"], "txt")
 
         asyncio.run(run_checks())
+
+    def test_surrogate_characters_sanitized(self):
+        with mock.patch.dict(extractors.HANDLERS, {".txt": lambda _p: {
+            "blocks": [{"kind": "text", "text": "Bad\ud800char", "page": None, "level": 1}],
+            "pages": {1: "Page\udfffbad"},
+            "notes": ["Note\ud801x"],
+            "metadata": {"title": "Doc\ud802"},
+        }}):
+            fake = self.tmp / "weird.txt"
+            fake.write_text("placeholder", encoding="utf-8")
+            rec, _ = store.extract(fake)
+        encoded = json.dumps(rec, ensure_ascii=False).encode("utf-8")
+        self.assertIn(b"Bad", encoded)
+
+    def test_file_uri_quoted_path_and_directory_error(self):
+        txt = self.tmp / "uri sample.txt"
+        txt.write_text("Loaded via URI and quotes.", encoding="utf-8")
+
+        r_uri = server.extract_document(txt.as_uri())
+        self.assertEqual(r_uri["filename"], "uri sample.txt")
+        r_quote = server.extract_document(f'"{txt}"')
+        self.assertTrue(r_quote["cached"])
+        sec = server.get_document_section(txt.as_uri(), "s1")
+        self.assertIn("Loaded via URI", sec["content"])
+
+        with self.assertRaises(IsADirectoryError):
+            server.extract_document(str(self.tmp))
+
+    def test_offset_pagination_for_section_and_page(self):
+        csv_path = self.tmp / "paged.csv"
+        csv_path.write_text("k,v\n" + "\n".join(f"key_{i},val_{i}" for i in range(15)), encoding="utf-8")
+        did = server.extract_document(str(csv_path))["doc_id"]
+
+        p1 = server.get_document_section(did, "s1", max_chars=40, offset=0)
+        self.assertTrue(p1["truncated"])
+        self.assertEqual(p1["offset"], 0)
+        p2 = server.get_document_section(did, "s1", max_chars=5000, offset=40)
+        self.assertFalse(p2["truncated"])
+        self.assertEqual(p2["offset"], 40)
+        self.assertEqual(p1["content"] + p2["content"], server.get_document_section(did, "s1")["content"])
+
+        pg1 = server.get_document_page(did, 1, max_chars=40, offset=0)
+        pg2 = server.get_document_page(did, 1, max_chars=5000, offset=40)
+        self.assertTrue(pg1["truncated"])
+        self.assertEqual(pg1["content"] + pg2["content"], server.get_document_page(did, 1)["content"])
+
+        with self.assertRaises(ValueError):
+            server.get_document_section(did, "s1", offset=-1)
+        with self.assertRaises(ValueError):
+            server.get_document_page(did, 1, offset=-1)
+
+    def test_mcp_instructions_annotations_and_schema_descriptions(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        env = dict(os.environ)
+        env["DOC_EXTRACTOR_HOME"] = str(self.tmp / "storage")
+
+        async def check_meta():
+            params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "server.py")], env=env)
+            async with stdio_client(params) as (r, w):
+                async with ClientSession(r, w) as s:
+                    init = await s.initialize()
+                    self.assertTrue(init.instructions and "extract_document" in init.instructions)
+                    tools = (await s.list_tools()).tools
+                    self.assertEqual(len(tools), 7)
+                    for t in tools:
+                        self.assertIsNotNone(t.annotations, f"Missing annotations on {t.name}")
+                        self.assertFalse(t.annotations.destructiveHint)
+                        self.assertFalse(t.annotations.openWorldHint)
+                        for prop_name, prop_schema in t.inputSchema.get("properties", {}).items():
+                            self.assertIn("description", prop_schema, f"Missing description on {t.name}.{prop_name}")
+
+        asyncio.run(check_meta())
+
+    def test_streamable_http_transport_and_cli(self):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        env = dict(os.environ)
+        env["DOC_EXTRACTOR_HOME"] = str(self.tmp / "storage")
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "server.py"), "--transport", "streamable-http", "--host", "127.0.0.1", "--port", str(port)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"HTTP server exited early: {proc.stderr.read().decode('utf-8', 'replace')}")
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                        break
+                except OSError:
+                    time.sleep(0.15)
+            else:
+                raise TimeoutError("Timed out waiting for streamable-http MCP port")
+
+            async def check_http():
+                url = f"http://127.0.0.1:{port}/mcp"
+                async with streamable_http_client(url) as (r, w, _get_sid):
+                    async with ClientSession(r, w) as s:
+                        await s.initialize()
+                        tools = sorted(t.name for t in (await s.list_tools()).tools)
+                        self.assertEqual(len(tools), 7)
+                        listed = json.loads((await s.call_tool("list_documents", {})).content[0].text)
+                        self.assertEqual(listed, {"count": 0, "documents": []})
+
+            asyncio.run(check_http())
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def test_store_tmp_cleanup_concurrent_extract_and_packaged_cache_dir(self):
+        bad = self.tmp / "broken.json"
+        bad.write_text("{bad", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            store.extract(bad)
+        ex_dir = store._extracted_dir()
+        if ex_dir.exists():
+            self.assertEqual(list(ex_dir.glob("*.tmp")), [])
+
+        txt = self.tmp / "concurrent.txt"
+        txt.write_text("Shared document for thread concurrency check.", encoding="utf-8")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: store.extract(txt), range(6)))
+        ids = {r[0]["doc_id"] for r in results}
+        self.assertEqual(len(ids), 1)
+        # Stray .tmp files ignored by list_docs
+        (ex_dir / "stray.tmp").write_text("partial", encoding="utf-8")
+        self.assertEqual(len(store.list_docs()), 1)
+
+        # Packaged fallback path when DOC_EXTRACTOR_HOME is unset outside a repo checkout
+        fake_store_file = self.tmp / "site-packages" / "store.py"
+        fake_store_file.parent.mkdir(parents=True)
+        fake_store_file.write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DOC_EXTRACTOR_HOME", None)
+            with mock.patch.object(store, "__file__", str(fake_store_file)):
+                expected = Path.home() / ".cache" / "document-context-mcp" / "extracted"
+                self.assertEqual(store._extracted_dir(), expected)
+
+    def test_compare_documents_accepts_raw_file_paths(self):
+        f1 = self.tmp / "v1.md"
+        f2 = self.tmp / "v2.md"
+        f1.write_text("# Auth\nOld rule.\n", encoding="utf-8")
+        f2.write_text("# Auth\nNew rule.\n\n# Billing\nAdded.\n", encoding="utf-8")
+        cmp_res = server.compare_documents(str(f1), str(f2))
+        self.assertEqual(cmp_res["added_sections"], ["Billing"])
+        self.assertEqual(len(cmp_res["changed_sections"]), 1)
+
+    def test_streamable_http_stateless_all_tools_and_concurrent_calls(self):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        pdf_a = self.tmp / "http_a.pdf"
+        pdf_b = self.tmp / "http_b.pdf"
+        import pymupdf
+        for path, body in ((pdf_a, "Token auth v1."), (pdf_b, "Token auth v2 with refresh.")):
+            with pymupdf.open() as d:
+                p = d.new_page()
+                p.insert_text((72, 72), "1 Auth", fontsize=16)
+                p.insert_text((72, 100), body, fontsize=11)
+                d.save(path)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        env = dict(os.environ)
+        env["DOC_EXTRACTOR_HOME"] = str(self.tmp / "storage")
+        proc = subprocess.Popen(
+            [
+                sys.executable, str(ROOT / "server.py"),
+                "--transport", "streamable-http", "--host", "127.0.0.1", "--port", str(port), "--stateless",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Stateless HTTP server exited early: {proc.stderr.read().decode('utf-8', 'replace')}")
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                        break
+                except OSError:
+                    time.sleep(0.15)
+            else:
+                raise TimeoutError("Timed out waiting for stateless streamable-http MCP port")
+
+            async def run_all():
+                url = f"http://127.0.0.1:{port}/mcp"
+                async with streamable_http_client(url) as (r, w, _get_sid):
+                    async with ClientSession(r, w) as s:
+                        await s.initialize()
+                        ra, rb = await asyncio.gather(
+                            s.call_tool("extract_document", {"path": str(pdf_a)}),
+                            s.call_tool("extract_document", {"path": str(pdf_b)}),
+                        )
+                        da = json.loads(ra.content[0].text)["doc_id"]
+                        db = json.loads(rb.content[0].text)["doc_id"]
+
+                        r_sum, r_search, r_sec, r_page, r_cmp, r_list = await asyncio.gather(
+                            s.call_tool("get_document_summary", {"doc": da}),
+                            s.call_tool("search_document", {"doc": da, "query": "token"}),
+                            s.call_tool("get_document_section", {"doc": da, "section_id": "s1"}),
+                            s.call_tool("get_document_page", {"doc": da, "page": 1}),
+                            s.call_tool("compare_documents", {"doc_a": da, "doc_b": db}),
+                            s.call_tool("list_documents", {}),
+                        )
+                        self.assertEqual(len(json.loads(r_sum.content[0].text)["summaries"]), 1)
+                        self.assertEqual(json.loads(r_search.content[0].text)["results"][0]["section_id"], "s1")
+                        self.assertIn("Token auth v1", json.loads(r_sec.content[0].text)["content"])
+                        self.assertIn("1 Auth", json.loads(r_page.content[0].text)["content"])
+                        self.assertEqual(len(json.loads(r_cmp.content[0].text)["changed_sections"]), 1)
+                        self.assertEqual(json.loads(r_list.content[0].text)["count"], 2)
+
+            asyncio.run(run_all())
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def test_large_multipage_pdf_and_pagination_stdio(self):
+        import pymupdf
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        big_pdf = self.tmp / "thirty_pages.pdf"
+        with pymupdf.open() as doc:
+            for pno in range(1, 31):
+                page = doc.new_page()
+                page.insert_text((72, 72), f"Chapter {pno}", fontsize=16)
+                page.insert_text((72, 100), f"Detailed specification content for module_{pno} " * 4, fontsize=11)
+            doc.save(big_pdf)
+
+        env = dict(os.environ)
+        env["DOC_EXTRACTOR_HOME"] = str(self.tmp / "storage")
+
+        async def run_big():
+            params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "server.py")], env=env)
+            async with stdio_client(params) as (r, w):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    ex = json.loads((await s.call_tool("extract_document", {"path": str(big_pdf)})).content[0].text)
+                    self.assertEqual(ex["page_count"], 30)
+                    self.assertEqual(len(ex["sections"]), 30)
+                    did = ex["doc_id"]
+
+                    hits = json.loads((await s.call_tool("search_document", {"doc": did, "query": "module_27"})).content[0].text)
+                    self.assertEqual(hits["results"][0]["section_id"], "s27")
+
+                    c1 = json.loads((await s.call_tool("get_document_section", {"doc": did, "section_id": "s27", "max_chars": 50, "offset": 0})).content[0].text)
+                    c2 = json.loads((await s.call_tool("get_document_section", {"doc": did, "section_id": "s27", "max_chars": 500, "offset": 50})).content[0].text)
+                    self.assertTrue(c1["truncated"])
+                    self.assertIn("module_27", c1["content"] + c2["content"])
+
+        asyncio.run(run_big())
 
 
 if __name__ == "__main__":
