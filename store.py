@@ -309,6 +309,25 @@ def resolve_folder(raw):
     return p
 
 
+def resolve_source_path(target):
+    """Resolve an image or PDF path from a file path, file:// URI, doc_id, or cached filename."""
+    if not target or not str(target).strip():
+        raise ValueError("Target path or document reference must not be empty.")
+    try:
+        p = _resolve_path(target)
+        if p.is_dir():
+            raise IsADirectoryError(f"Expected a file path, got a directory: {p}")
+        if p.is_file():
+            return p
+    except (OSError, ValueError):
+        pass
+    rec = load(target)
+    p = Path(rec["path"])
+    if not p.is_file():
+        raise FileNotFoundError(f"Original file no longer exists on disk: {p}")
+    return p
+
+
 def iter_supported_files(folder, recursive=True, extensions=None, max_files=100):
     """Return (selected_paths, total_matching) for supported files under folder."""
     if max_files <= 0:

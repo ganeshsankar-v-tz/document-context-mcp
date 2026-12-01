@@ -329,8 +329,9 @@ docker run -i --rm -e MCP_TRANSPORT=stdio -v /path/to/docs:/docs:ro document-con
 | `DOC_EXTRACTOR_HOME` | `./storage` (repo) or `~/.cache/document-context-mcp` (installed) | Directory storing `extracted/`, `embeddings/`, `summaries/`, and `usage.json` |
 | `DOC_EMBEDDING_PROVIDER` | Auto (`openai`, `gemini`, `ollama`, else `local-ngram`) | Override embedding backend for `search_document` |
 | `DOC_EMBEDDING_MODEL` | Provider default (`text-embedding-3-small`, `text-embedding-004`, `nomic-embed-text`, `subword-hash-256`) | Override embedding model name |
-| `DOC_LLM_PROVIDER` | Auto (`openai`, `anthropic`, `gemini`, `ollama`, else disabled) | Override LLM backend for `get_document_summary(..., ai=True)` |
+| `DOC_LLM_PROVIDER` | Auto (`openai`, `anthropic`, `gemini`, `ollama`, else disabled) | Override LLM backend for `get_document_summary(..., ai=True)` and `inspect_image(..., ai_vision=True)` |
 | `DOC_LLM_MODEL` | Provider default (`gpt-4o-mini`, `claude-3-5-haiku-latest`, `gemini-2.5-flash`, `llama3.2`) | Override LLM summary model name |
+| `DOC_VISION_MODEL` | Defaults to `DOC_LLM_MODEL` (or `llama3.2-vision` for Ollama) | Override vision model for `inspect_image(..., ai_vision=True)` |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | — | Enables OpenAI or OpenAI-compatible embeddings and AI summaries |
 | `ANTHROPIC_API_KEY` | — | Enables Claude AI summaries |
 | `GEMINI_API_KEY` | — | Enables Gemini embeddings and AI summaries |
@@ -356,9 +357,9 @@ The server registers MCP `instructions` and `ToolAnnotations` (`readOnlyHint`, `
 1. **Level 1 (`extract_document` / `extract_folder`)**: Pass a file path, `file://` URI, or folder path. Review `sections` (IDs, titles, pages, token counts, top keywords) and `notes`.
 2. **Level 2 (`search_document` / `search_all_documents` / `get_document_summary`)**: Find relevant sections across one or many documents via `hybrid`, `semantic`, or `keyword` search, or read short extractive/AI summaries.
 3. **Level 3 (`get_document_section` / `get_document_page`)**: Fetch full content for only the required section or page. If `truncated: true`, call again with `offset` incremented by `len(content)` (e.g., `offset=6000`).
-4. **Resources & Prompts**: Clients supporting MCP resources/prompts can read `doc://documents`, `doc://usage`, `doc://{doc_id}/outline`, `doc://{doc_id}/section/{section_id}`, `doc://{doc_id}/page/{page}`, or invoke `analyze_document`, `compare_versions`, and `search_knowledge_base`.
-5. **Version diffing (`compare_documents`)**: Pass two paths, filenames, or `doc_id`s to inspect `added_sections`, `removed_sections`, and `changed_sections`.
-6. **Scanned PDFs / images without OCR**: If `notes` reports OCR is unavailable, ask the agent to view the original file directly using multimodal vision.
+4. **Screenshots, UI Images & Diagrams (`inspect_image`)**: Pass an image path/URI (`.png`, `.jpg`, `.webp`, etc.) or PDF `page` to get dimensions, dominant colors, OCR text + line bounding boxes, cropped regions (`crop="x,y,w,h"` or normalized `0..1`), optional `ai_vision=True`, and MCP `ImageContent` directly.
+5. **Resources & Prompts**: Clients supporting MCP resources/prompts can read `doc://documents`, `doc://usage`, `doc://{doc_id}/outline`, `doc://{doc_id}/section/{section_id}`, `doc://{doc_id}/page/{page}`, or invoke `analyze_document`, `inspect_screenshot`, `compare_versions`, and `search_knowledge_base`.
+6. **Version diffing (`compare_documents`)**: Pass two paths, filenames, or `doc_id`s to inspect `added_sections`, `removed_sections`, and `changed_sections`.
 
 ---
 

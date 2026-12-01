@@ -96,6 +96,7 @@ CLI options: `--transport {stdio,streamable-http,sse}`, `--host`, `--port`, `--p
 | `search_all_documents` | 2 | Global BM25 + embedding search across all (or selected) cached docs | `query`, `docs=[]`, `top_k=10`, `mode="hybrid"` |
 | `get_document_section` | 3 | Full text of one section (by ID or title), paginated | `doc`, `section_id`, `max_chars=6000`, `offset=0` |
 | `get_document_page` | 3 | Text of one page / slide / sheet (1-based), paginated | `doc`, `page`, `max_chars=6000`, `offset=0` |
+| `inspect_image` | 3 | Inspect screenshot/image/PDF page: dimensions, dominant colors, OCR text + bounds, optional AI vision, and MCP `ImageContent` | `target`, `page=1`, `prompt=""`, `crop=""`, `max_dim=1280`, `include_image=True`, `ai_vision=False` |
 | `compare_documents` | — | Added, removed, and changed sections with line diffs | `doc_a`, `doc_b` |
 | `list_documents` | — | List cached documents (`count` and `documents`) | — |
 | `get_token_usage` | — | Report delivered tokens vs full-document baseline & savings (`%`) | `doc=""`, `reset=False` |
@@ -112,6 +113,7 @@ CLI options: `--transport {stdio,streamable-http,sse}`, `--host`, `--port`, `--p
   - `doc://{doc_id}/page/{page}` — 1-based page/slide/sheet text
 - **Prompts**:
   - `analyze_document(path, focus="")` — Guided 3-level progressive extraction workflow
+  - `inspect_screenshot(path, focus="")` — Screenshot/UI inspection workflow using `inspect_image`
   - `compare_versions(doc_a, doc_b)` — Section-by-section version diffing workflow
   - `search_knowledge_base(question, folder="")` — Multi-document extraction + cited search workflow
 

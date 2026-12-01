@@ -1,4 +1,5 @@
 """File -> {blocks, pages, notes, metadata}. Blocks are ordered heading/text/table pieces."""
+import base64
 import contextlib
 import csv
 import io
@@ -51,23 +52,70 @@ def _clean_text(text):
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
+def _ensure_tesseract():
+    import pytesseract
+    cmd = os.environ.get("TESSERACT_CMD")
+    if cmd:
+        pytesseract.pytesseract.tesseract_cmd = cmd
+    elif shutil.which(pytesseract.pytesseract.tesseract_cmd) is None:
+        for candidate in (
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+        ):
+            if os.path.isfile(candidate):
+                pytesseract.pytesseract.tesseract_cmd = candidate
+                break
+    return pytesseract
+
+
 def _ocr(img):
     try:
-        import pytesseract
-        cmd = os.environ.get("TESSERACT_CMD")
-        if cmd:
-            pytesseract.pytesseract.tesseract_cmd = cmd
-        elif shutil.which(pytesseract.pytesseract.tesseract_cmd) is None:
-            for candidate in (
-                r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-                r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-            ):
-                if os.path.isfile(candidate):
-                    pytesseract.pytesseract.tesseract_cmd = candidate
-                    break
+        pytesseract = _ensure_tesseract()
         return _clean_text(pytesseract.image_to_string(img).strip())
     except Exception:
         return None
+
+
+def _ocr_with_boxes(img, max_lines=200):
+    """Return line-level OCR text + bounding boxes [x, y, w, h] when Tesseract is installed."""
+    try:
+        pytesseract = _ensure_tesseract()
+        data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+    except Exception:
+        return []
+
+    lines = {}
+    n = len(data.get("text", []))
+    for i in range(n):
+        word = (data["text"][i] or "").strip()
+        if not word:
+            continue
+        key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+        x, y, w, h = int(data["left"][i]), int(data["top"][i]), int(data["width"][i]), int(data["height"][i])
+        try:
+            conf = float(data["conf"][i])
+        except (TypeError, ValueError):
+            conf = -1.0
+        entry = lines.setdefault(key, {"words": [], "x0": x, "y0": y, "x1": x + w, "y1": y + h, "confs": []})
+        entry["words"].append(_clean_text(word))
+        entry["x0"] = min(entry["x0"], x)
+        entry["y0"] = min(entry["y0"], y)
+        entry["x1"] = max(entry["x1"], x + w)
+        entry["y1"] = max(entry["y1"], y + h)
+        if conf >= 0:
+            entry["confs"].append(conf)
+
+    out = []
+    for entry in lines.values():
+        avg_conf = round(sum(entry["confs"]) / len(entry["confs"]), 1) if entry["confs"] else None
+        out.append({
+            "text": " ".join(entry["words"]),
+            "bbox": [entry["x0"], entry["y0"], entry["x1"] - entry["x0"], entry["y1"] - entry["y0"]],
+            **({"confidence": avg_conf} if avg_conf is not None else {}),
+        })
+        if len(out) >= max_lines:
+            break
+    return out
 
 
 def _b(kind, text, page=None, level=1):
@@ -277,15 +325,157 @@ def _pptx(path):
     return {"blocks": blocks, "pages": pages, "notes": [], "metadata": {"page_count": len(pages), "unit": "slide"}}
 
 
+def _dominant_colors(img, n=5):
+    if img.width <= 0 or img.height <= 0:
+        return []
+    thumb = img.convert("RGB")
+    thumb.thumbnail((64, 64))
+    q = thumb.quantize(colors=n)
+    pal = q.getpalette() or []
+    counts = sorted(q.getcolors() or [], reverse=True)
+    colors = []
+    for _, idx in counts[:n]:
+        base = idx * 3
+        if base + 2 < len(pal):
+            colors.append(f"#{pal[base]:02x}{pal[base + 1]:02x}{pal[base + 2]:02x}")
+    return colors
+
+
+def _image_info_dict(img, file_size=None, fmt=None):
+    w, h = img.width, img.height
+    orientation = "landscape" if w > h else ("portrait" if h > w else "square")
+    info = {
+        "width": w,
+        "height": h,
+        "aspect_ratio": round(w / h, 3) if h else None,
+        "orientation": orientation,
+        "format": fmt or img.format or "PNG",
+        "mode": img.mode,
+        "dominant_colors": _dominant_colors(img),
+    }
+    if file_size is not None:
+        info["file_size_bytes"] = file_size
+    try:
+        from PIL import ExifTags
+        raw_exif = img.getexif()
+        exif = {}
+        for tag_id, val in (raw_exif.items() if raw_exif else ()):
+            if isinstance(val, (str, int, float)) and len(str(val)) <= 120:
+                name = str(ExifTags.TAGS.get(tag_id, tag_id))
+                exif[name] = val
+            if len(exif) >= 15:
+                break
+        if exif:
+            info["exif"] = exif
+    except Exception:
+        pass
+    return info
+
+
+def _parse_crop(crop, width, height):
+    parts = [p.strip() for p in crop.split(",")]
+    if len(parts) != 4:
+        raise ValueError("crop must be 'x,y,width,height' (pixels or normalized 0..1 floats).")
+    vals = [float(p) for p in parts]
+    is_norm = any("." in p for p in parts) and all(0.0 <= v <= 1.0 for v in vals)
+    x, y, cw, ch = vals
+    if is_norm:
+        x, y, cw, ch = x * width, y * height, cw * width, ch * height
+    if cw <= 0 or ch <= 0:
+        raise ValueError("crop width and height must be positive.")
+    left = max(0, min(width - 1, int(round(x))))
+    top = max(0, min(height - 1, int(round(y))))
+    right = max(left + 1, min(width, int(round(x + cw))))
+    bottom = max(top + 1, min(height, int(round(y + ch))))
+    return (left, top, right, bottom)
+
+
 def _image(path):
     from PIL import Image
+    p = Path(path)
+    fsize = p.stat().st_size if p.exists() else None
     with Image.open(path) as img:
         txt = _ocr(img)
-        width, height = img.width, img.height
-    notes = [] if txt else ["No OCR text (Tesseract missing or image has no text). Send the original image to AI vision."]
+        meta = _image_info_dict(img, file_size=fsize)
+    meta["page_count"] = 1
+    notes = [] if txt else ["No OCR text (Tesseract missing or image has no text). Call inspect_image or use AI vision on the original image."]
     txt = txt or ""
-    return {"blocks": [_b("heading", Path(path).name, 1), _b("text", txt, 1)], "pages": {1: txt}, "notes": notes,
-            "metadata": {"width": width, "height": height, "page_count": 1}}
+    return {"blocks": [_b("heading", p.name, 1), _b("text", txt, 1)], "pages": {1: txt}, "notes": notes, "metadata": meta}
+
+
+def load_image_for_inspection(path, page=1, max_dim=1280, crop="", include_image=True):
+    """Load an image file or render a PDF page, extract metadata/OCR bounds, optionally crop/resize, and base64-encode."""
+    from PIL import Image
+    import pymupdf
+
+    if max_dim < 0:
+        raise ValueError("max_dim must be >= 0.")
+    p = Path(path)
+    ext = p.suffix.lower()
+    if ext == ".pdf":
+        with pymupdf.open(path) as doc:
+            if doc.needs_pass:
+                raise ValueError(f"PDF is password-protected/encrypted and cannot be rendered without a password: {p.name}")
+            if page < 1 or page > len(doc):
+                raise ValueError(f"Page {page} not found. Valid range: 1-{len(doc)}")
+            pix = doc[page - 1].get_pixmap(dpi=150)
+            img = Image.open(io.BytesIO(pix.tobytes("png")))
+            img.load()
+            orig_fmt = "PNG"
+            fsize = None
+    elif ext in {e for e, fn in HANDLERS.items() if fn is _image}:
+        with Image.open(path) as src:
+            orig_fmt = src.format or ext.lstrip(".").upper()
+            img = src.copy()
+        fsize = p.stat().st_size if p.exists() else None
+    else:
+        raise ValueError(f"inspect_image supports image files and PDF pages, not '{ext}'.")
+
+    with img:
+        orig_w, orig_h = img.width, img.height
+        applied_crop = None
+        if crop and crop.strip():
+            box = _parse_crop(crop, orig_w, orig_h)
+            img = img.crop(box)
+            applied_crop = list(box)
+
+        info = _image_info_dict(img, file_size=fsize, fmt=orig_fmt)
+        info["original_width"] = orig_w
+        info["original_height"] = orig_h
+        if ext == ".pdf":
+            info["page"] = page
+        if applied_crop is not None:
+            info["crop_box"] = applied_crop
+
+        ocr_txt = _ocr(img) or ""
+        ocr_boxes = _ocr_with_boxes(img)
+        info["ocr_text"] = ocr_txt
+        info["ocr_line_count"] = len(ocr_boxes)
+        info["ocr_lines"] = ocr_boxes
+
+        b64_data, mime_type = None, None
+        if include_image:
+            out_img = img
+            if max_dim > 0 and max(out_img.width, out_img.height) > max_dim:
+                out_img = out_img.copy()
+                out_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            info["delivered_width"] = out_img.width
+            info["delivered_height"] = out_img.height
+
+            buf = io.BytesIO()
+            use_jpeg = orig_fmt in ("JPEG", "JPG") and out_img.mode in ("RGB", "L") and not applied_crop
+            if use_jpeg:
+                out_img.save(buf, format="JPEG", quality=85, optimize=True)
+                mime_type = "image/jpeg"
+            else:
+                if out_img.mode not in ("RGB", "RGBA", "L", "LA"):
+                    out_img = out_img.convert("RGBA" if "transparency" in out_img.info else "RGB")
+                out_img.save(buf, format="PNG", optimize=True)
+                mime_type = "image/png"
+            b64_data = base64.b64encode(buf.getvalue()).decode("ascii")
+            info["delivered_bytes"] = len(buf.getvalue())
+
+        return info, b64_data, mime_type
 
 
 def _csv(path):

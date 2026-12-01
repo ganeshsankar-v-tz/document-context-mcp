@@ -1,5 +1,6 @@
 """Unit tests covering extraction, mocked OCR, sectioning, search, comparison, store, server, and MCP stdio."""
 import asyncio
+import base64
 import concurrent.futures
 import contextlib
 import io
@@ -794,7 +795,7 @@ class StoreAndServerTests(unittest.TestCase):
                     init = await s.initialize()
                     self.assertTrue(init.instructions and "extract_document" in init.instructions)
                     tools = (await s.list_tools()).tools
-                    self.assertEqual(len(tools), 10)
+                    self.assertEqual(len(tools), 11)
                     for t in tools:
                         self.assertIsNotNone(t.annotations, f"Missing annotations on {t.name}")
                         self.assertFalse(t.annotations.destructiveHint)
@@ -839,7 +840,7 @@ class StoreAndServerTests(unittest.TestCase):
                     async with ClientSession(r, w) as s:
                         await s.initialize()
                         tools = sorted(t.name for t in (await s.list_tools()).tools)
-                        self.assertEqual(len(tools), 10)
+                        self.assertEqual(len(tools), 11)
                         listed = json.loads((await s.call_tool("list_documents", {})).content[0].text)
                         self.assertEqual(listed, {"count": 0, "documents": []})
 
@@ -1360,16 +1361,173 @@ class AiFeaturesTests(unittest.TestCase):
                     self.assertIn("1 Setup Guide", pg_txt)
 
                     prompts = {p.name for p in (await s.list_prompts()).prompts}
-                    self.assertEqual(prompts, {"analyze_document", "compare_versions", "search_knowledge_base"})
+                    self.assertEqual(prompts, {"analyze_document", "inspect_screenshot", "compare_versions", "search_knowledge_base"})
 
                     p_an = await s.get_prompt("analyze_document", {"path": str(pdf_path), "focus": "setup"})
                     self.assertIn("setup", p_an.messages[0].content.text)
+                    p_img = await s.get_prompt("inspect_screenshot", {"path": str(pdf_path), "focus": "red card"})
+                    self.assertIn("inspect_image", p_img.messages[0].content.text)
                     p_cmp = await s.get_prompt("compare_versions", {"doc_a": "v1.pdf", "doc_b": "v2.pdf"})
                     self.assertIn("compare_documents", p_cmp.messages[0].content.text)
                     p_kb = await s.get_prompt("search_knowledge_base", {"question": "auth", "folder": str(self.tmp)})
                     self.assertIn("extract_folder", p_kb.messages[0].content.text)
 
         asyncio.run(run_rp())
+
+    def test_inspect_image_screenshot_colors_crop_resize_and_pdf_page(self):
+        import pymupdf
+        from PIL import Image
+
+        shot_path = self.tmp / "mobile_ui.png"
+        with Image.new("RGB", (400, 800), color=(25, 118, 210)) as im:
+            for y in range(400, 800):
+                for x in range(400):
+                    im.putpixel((x, y), (211, 47, 47))
+            im.save(shot_path)
+
+        outline = server.extract_document(str(shot_path))
+        self.assertEqual(outline["image"]["width"], 400)
+        self.assertEqual(outline["image"]["height"], 800)
+        self.assertEqual(outline["image"]["orientation"], "portrait")
+        self.assertTrue(outline["image"]["dominant_colors"])
+
+        # Crop normalized bottom half (red alert card region)
+        cropped = server.inspect_image(str(shot_path), crop="0.0,0.5,1.0,0.5", max_dim=0)
+        self.assertEqual(len(cropped), 2)
+        c_meta = json.loads(cropped[0].text)
+        self.assertEqual(c_meta["width"], 400)
+        self.assertEqual(c_meta["height"], 400)
+        self.assertEqual(c_meta["dominant_colors"], ["#d32f2f"])
+        self.assertEqual(cropped[1].mimeType, "image/png")
+
+        # Downscale wide image + include_image=False
+        wide_path = self.tmp / "wide.jpg"
+        with Image.new("RGB", (1600, 800), color=(30, 140, 60)) as wim:
+            wim.save(wide_path, format="JPEG")
+        resized = server.inspect_image(str(wide_path), max_dim=200)
+        r_meta = json.loads(resized[0].text)
+        self.assertEqual((r_meta["delivered_width"], r_meta["delivered_height"]), (200, 100))
+        self.assertEqual(resized[1].mimeType, "image/jpeg")
+
+        no_img = server.inspect_image(str(wide_path), include_image=False)
+        self.assertEqual(len(no_img), 1)
+        self.assertFalse(json.loads(no_img[0].text)["image_returned"])
+
+        # Render PDF page 2 as screenshot/diagram image
+        pdf_path = self.tmp / "slides.pdf"
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((72, 72), "Page One", fontsize=16)
+            doc.new_page().insert_text((72, 72), "Page Two Diagram", fontsize=16)
+            doc.save(pdf_path)
+        pdf_view = server.inspect_image(str(pdf_path), page=2, max_dim=600)
+        self.assertEqual(len(pdf_view), 2)
+        p_meta = json.loads(pdf_view[0].text)
+        self.assertEqual(p_meta["page"], 2)
+        self.assertEqual(pdf_view[1].mimeType, "image/png")
+
+        with self.assertRaises(ValueError):
+            server.inspect_image(str(pdf_path), page=9)
+        with self.assertRaises(ValueError):
+            server.inspect_image(str(shot_path), crop="bad")
+
+    def test_inspect_image_ocr_boxes_and_ai_vision_mocked(self):
+        from PIL import Image
+
+        shot = self.tmp / "trip_summary.png"
+        with Image.new("RGB", (300, 200), color="white") as im:
+            im.save(shot)
+
+        fake_pt = mock.MagicMock()
+        fake_pt.pytesseract.tesseract_cmd = "tesseract"
+        fake_pt.Output.DICT = "dict"
+        fake_pt.image_to_string.return_value = "19 Boarded\nNot got off"
+        fake_pt.image_to_data.return_value = {
+            "text": ["19", "Boarded", "", "Not", "got", "off"],
+            "block_num": [1, 1, 1, 2, 2, 2],
+            "par_num": [1, 1, 1, 1, 1, 1],
+            "line_num": [1, 1, 1, 1, 1, 1],
+            "left": [10, 35, 0, 12, 50, 82],
+            "top": [20, 20, 0, 90, 90, 90],
+            "width": [20, 60, 0, 32, 28, 25],
+            "height": [14, 14, 0, 14, 14, 14],
+            "conf": ["95", "92", "-1", "91", "89", "90"],
+        }
+
+        with mock.patch.dict(sys.modules, {"pytesseract": fake_pt}):
+            fb = server.inspect_image(str(shot), ai_vision=True)
+        fb_meta = json.loads(fb[0].text)
+        self.assertEqual(fb_meta["ocr_line_count"], 2)
+        self.assertEqual(fb_meta["ocr_lines"][0]["text"], "19 Boarded")
+        self.assertEqual(fb_meta["ocr_lines"][0]["bbox"], [10, 20, 85, 14])
+        self.assertIn("No external vision LLM configured", fb_meta["vision_note"])
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                class _R:
+                    def raise_for_status(self):
+                        return None
+
+                    def json(self):
+                        if "anthropic" in url:
+                            return {"content": [{"type": "text", "text": "Anthropic screenshot analysis."}]}
+                        if "generativelanguage" in url:
+                            return {"candidates": [{"content": {"parts": [{"text": "Gemini screenshot analysis."}]}}]}
+                        if "/api/chat" in url:
+                            return {"message": {"content": "Ollama screenshot analysis."}}
+                        return {"choices": [{"message": {"content": "OpenAI screenshot analysis."}}]}
+
+                return _R()
+
+        for env_patch, expected in [
+            ({"OPENAI_API_KEY": "sk-test"}, "OpenAI screenshot analysis."),
+            ({"ANTHROPIC_API_KEY": "ant-test"}, "Anthropic screenshot analysis."),
+            ({"GEMINI_API_KEY": "gem-test"}, "Gemini screenshot analysis."),
+            ({"OLLAMA_HOST": "http://127.0.0.1:11434"}, "Ollama screenshot analysis."),
+        ]:
+            with mock.patch.dict(os.environ, env_patch):
+                with mock.patch("httpx.Client", _FakeClient):
+                    res = server.inspect_image(str(shot), prompt="Check cards", include_image=False, ai_vision=True)
+            self.assertEqual(len(res), 1)
+            meta = json.loads(res[0].text)
+            self.assertEqual(meta["vision_analysis"], expected)
+
+    def test_inspect_image_mcp_stdio(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from PIL import Image
+
+        shot = self.tmp / "device_screen.png"
+        with Image.new("RGB", (320, 640), color=(211, 47, 47)) as im:
+            im.save(shot)
+        env = dict(os.environ)
+        env["DOC_EXTRACTOR_HOME"] = str(self.tmp / "storage")
+
+        async def run_img():
+            params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "server.py")], env=env)
+            async with stdio_client(params) as (r, w):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    res = await s.call_tool("inspect_image", {"target": str(shot)})
+                    self.assertFalse(res.isError)
+                    self.assertEqual(len(res.content), 2)
+                    self.assertEqual(res.content[0].type, "text")
+                    self.assertEqual(res.content[1].type, "image")
+                    meta = json.loads(res.content[0].text)
+                    self.assertEqual((meta["width"], meta["height"]), (320, 640))
+                    raw = base64.b64decode(res.content[1].data)
+                    with Image.open(io.BytesIO(raw)) as decoded:
+                        self.assertEqual((decoded.width, decoded.height), (320, 640))
+
+        asyncio.run(run_img())
 
 
 if __name__ == "__main__":

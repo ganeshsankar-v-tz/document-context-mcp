@@ -5,22 +5,24 @@ import os
 import urllib.parse
 from typing import Annotated
 
+import mcp.types as types
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
 import store
-from ai_features import detect_embedding_provider, embed_texts
+from ai_features import analyze_image_with_ai, detect_embedding_provider, embed_texts
+from extractors import load_image_for_inspection
 from processing import _query_tokens, compare, hybrid_search
 
 INSTRUCTIONS = (
-    "Progressive document reader: use 3 levels to save context tokens. "
-    "(1) Call extract_document(path) or extract_folder(folder) first to get section outlines, pages, token counts, keywords, and notes. "
+    "Progressive document and image/screenshot reader: use 3 levels to save context tokens. "
+    "(1) Call extract_document(path) or extract_folder(folder) first to get section outlines, pages, image dimensions/colors, token counts, keywords, and notes. "
     "(2) Use search_document / search_all_documents (mode='hybrid', 'semantic', or 'keyword') or get_document_summary (optional ai=True) to locate relevant sections. "
     "(3) Call get_document_section or get_document_page only for needed parts (pass offset to paginate truncated results). "
-    "You can also read doc:// resources or use built-in prompts (analyze_document, compare_versions, search_knowledge_base). "
-    "Call get_token_usage() to inspect token savings vs loading full documents. "
-    "If notes indicate OCR is unavailable on an image or scanned PDF, inspect the original file with vision."
+    "(4) For PNG/JPG/WEBP screenshots, UI images, diagrams, or scanned PDF pages, call inspect_image(target) to get structured metadata, dominant colors, OCR text with line bounding boxes, cropped regions, optional AI vision analysis, and MCP ImageContent directly. "
+    "You can also read doc:// resources or use built-in prompts (analyze_document, inspect_screenshot, compare_versions, search_knowledge_base). "
+    "Call get_token_usage() to inspect token savings vs loading full documents."
 )
 
 mcp = FastMCP("document-context-extractor", instructions=INSTRUCTIONS)
@@ -69,6 +71,9 @@ def _outline(rec, cached=None, notes=None):
     }
     if cached is not None:
         out["cached"] = cached
+    meta = rec.get("metadata", {})
+    if "width" in meta and "height" in meta:
+        out["image"] = {k: meta[k] for k in ("width", "height", "aspect_ratio", "orientation", "format", "mode", "dominant_colors") if k in meta}
     return out
 
 
@@ -317,6 +322,47 @@ def get_token_usage(
     return store.get_usage(doc, reset)
 
 
+@mcp.tool(structured_output=False, annotations=ToolAnnotations(title="Inspect Image or Screenshot", **_RO.model_dump(exclude={"title"})))
+def inspect_image(
+    target: Annotated[str, Field(description="Image file path, PDF path, file:// URI, doc_id, or cached filename.")],
+    page: Annotated[int, Field(description="1-based page number when target is a PDF (ignored for single images).")] = 1,
+    prompt: Annotated[str, Field(description="Optional question/focus for ai_vision analysis (e.g. 'Check card counts, red badges, and button labels').")] = "",
+    crop: Annotated[str, Field(description="Optional crop region 'x,y,width,height' in pixels or normalized 0..1 fractions (e.g. '0,0.5,1,0.5').")] = "",
+    max_dim: Annotated[int, Field(description="Resize longest dimension to max_dim pixels when returning image bytes (0 keeps original size).")] = 1280,
+    include_image: Annotated[bool, Field(description="Include MCP ImageContent directly so your vision model can inspect the screenshot/page.")] = True,
+    ai_vision: Annotated[bool, Field(description="Run configured external vision LLM analysis (OpenAI/Anthropic/Gemini/Ollama) if available.")] = False,
+) -> list:
+    """Inspect an image, UI screenshot, or rendered PDF page: returns dimensions, dominant colors, OCR text + line bounds, optional AI vision summary, and MCP ImageContent."""
+    resolved = store.resolve_source_path(target)
+    rec, _ = store.extract(resolved)
+    info, b64_data, mime_type = load_image_for_inspection(
+        resolved, page=page, max_dim=max_dim, crop=crop, include_image=(include_image or ai_vision),
+    )
+    info["doc_id"] = rec["doc_id"]
+    info["filename"] = rec["name"]
+    info["path"] = str(resolved)
+    info["image_returned"] = bool(include_image and b64_data)
+
+    if ai_vision and b64_data:
+        try:
+            res = analyze_image_with_ai(b64_data, mime_type, prompt=prompt)
+            if res is None:
+                info["vision_note"] = (
+                    "No external vision LLM configured (set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OLLAMA_HOST); "
+                    "use the attached ImageContent directly."
+                )
+            else:
+                info["vision_analysis"], info["vision_provider"], info["vision_model"] = res
+        except Exception as exc:
+            info["vision_note"] = f"External vision analysis failed ({exc}); use the attached ImageContent directly."
+
+    store.record_usage("inspect_image", [rec], info)
+    out = [types.TextContent(type="text", text=json.dumps(info, ensure_ascii=False, indent=2))]
+    if include_image and b64_data:
+        out.append(types.ImageContent(type="image", data=b64_data, mimeType=mime_type))
+    return out
+
+
 @mcp.resource("doc://documents", name="cached_documents", title="Cached Documents", description="List of all extracted documents in cache.", mime_type="application/json")
 def documents_resource() -> str:
     docs = store.list_docs()
@@ -357,12 +403,22 @@ def analyze_document_prompt(path: str, focus: str = "") -> str:
     return (
         f"Analyze the document at `{path}`{target} using progressive context extraction:\n"
         f"1. Call `extract_document(path={path!r})` first to inspect the section outline, token counts, and notes.\n"
-        "2. If `notes` reports OCR is unavailable for an image or scanned PDF, inspect the original file with vision.\n"
+        "2. If `notes` reports OCR is unavailable for an image or scanned PDF, call `inspect_image` on that file/page to view it directly.\n"
         + (f"3. Call `search_document` for `{focus}` (and `get_document_summary` if needed) to locate relevant sections.\n"
            if focus.strip() else
            "3. Call `get_document_summary` or `search_document` to identify the key sections worth reading.\n")
         + "4. Call `get_document_section` / `get_document_page` only for the relevant sections (paginate with `offset` if `truncated=true`).\n"
         "5. Summarize your findings concisely with section/page citations, then call `get_token_usage` to report token savings."
+    )
+
+
+@mcp.prompt(name="inspect_screenshot", title="Inspect Screenshot or Image", description="Inspect a UI screenshot, photo, or diagram using inspect_image (metadata, OCR bounds, colors, and MCP ImageContent).")
+def inspect_screenshot_prompt(path: str, focus: str = "") -> str:
+    ask = f" Focus on: {focus}." if focus.strip() else ""
+    return (
+        f"Inspect the screenshot/image at `{path}` using `document-context`:\n"
+        f"1. Call `inspect_image(target={path!r}, prompt={focus!r})` to receive dimensions, dominant colors, OCR text + bounding boxes, and the visual image.\n"
+        f"2. If you need higher detail on a specific UI card or region, call `inspect_image` again with `crop='x,y,w,h'` (or normalized fractions like `'0,0.5,1,0.5'`).{ask}"
     )
 
 

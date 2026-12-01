@@ -52,6 +52,10 @@ def make_others(tmp):
     s.placeholders[1].text = "Phase 1: extractor"
     prs.save(tmp / "deck.pptx")
 
+    from PIL import Image
+    with Image.new("RGB", (240, 120), color=(211, 47, 47)) as im:
+        im.save(tmp / "screen.png")
+
 
 async def main():
     from mcp import ClientSession, StdioServerParameters
@@ -70,7 +74,7 @@ async def main():
                 await s.initialize()
                 tools = sorted(t.name for t in (await s.list_tools()).tools)
                 print("TOOLS:", tools)
-                assert len(tools) == 10
+                assert len(tools) == 11
 
                 async def call(name, args):
                     return await s.call_tool(name, args)
@@ -130,6 +134,12 @@ async def main():
                 multi = out(await call("search_all_documents", {"query": "biometric refresh tokens"}))
                 print("multi  :", [(r["filename"], r["section_id"]) for r in multi["results"][:2]])
                 assert multi["searched_docs"] == 5 and multi["results"][0]["filename"] == "req_v2.pdf"
+
+                img_res = await call("inspect_image", {"target": str(tmp / "screen.png")})
+                assert not img_res.isError and len(img_res.content) == 2 and img_res.content[1].type == "image"
+                img_meta = json.loads(img_res.content[0].text)
+                print("image  :", img_meta["width"], "x", img_meta["height"], img_meta["dominant_colors"], img_res.content[1].mimeType)
+                assert img_meta["width"] == 240 and img_meta["image_returned"] is True
 
                 usage = out(await call("get_token_usage", {}))
                 print("usage  :", usage["baseline_full_tokens"], "->", usage["tokens_delivered"], f"saved={usage['tokens_saved']}")

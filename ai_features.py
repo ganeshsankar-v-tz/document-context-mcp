@@ -170,6 +170,82 @@ def llm_model_id(provider=None):
     }.get(prov)
 
 
+def vision_model_id(provider=None):
+    prov = provider or detect_llm_provider()
+    if not prov:
+        return None
+    env_model = os.environ.get("DOC_VISION_MODEL", "").strip()
+    if env_model:
+        return env_model
+    if prov == "ollama" and not os.environ.get("DOC_LLM_MODEL", "").strip():
+        return "llama3.2-vision"
+    return llm_model_id(prov)
+
+
+def _call_llm(prov, model, prompt_text, image_b64=None, mime_type=None, max_tokens=450):
+    import httpx
+
+    with httpx.Client(timeout=45.0) as client:
+        if prov == "openai":
+            base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+            key = os.environ.get("OPENAI_API_KEY", "")
+            content = (
+                [{"type": "text", "text": prompt_text}, {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}}]
+                if image_b64 else prompt_text
+            )
+            resp = client.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0.2},
+            )
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"].strip()
+        if prov == "anthropic":
+            key = os.environ.get("ANTHROPIC_API_KEY", "")
+            content = (
+                [
+                    {"type": "image", "source": {"type": "base64", "media_type": mime_type, "data": image_b64}},
+                    {"type": "text", "text": prompt_text},
+                ]
+                if image_b64 else prompt_text
+            )
+            resp = client.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
+                json={"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": content}]},
+            )
+            resp.raise_for_status()
+            blocks = resp.json().get("content", [])
+            return " ".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        if prov == "gemini":
+            key = os.environ.get("GEMINI_API_KEY", "")
+            parts = [{"text": prompt_text}]
+            if image_b64:
+                parts.append({"inlineData": {"mimeType": mime_type, "data": image_b64}})
+            resp = client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": key},
+                json={"contents": [{"parts": parts}]},
+            )
+            resp.raise_for_status()
+            cands = resp.json().get("candidates", [])
+            res_parts = cands[0]["content"]["parts"] if cands else []
+            return " ".join(p.get("text", "") for p in res_parts).strip()
+        if prov == "ollama":
+            host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+            msg = {"role": "user", "content": prompt_text}
+            if image_b64:
+                msg["images"] = [image_b64]
+            resp = client.post(f"{host}/api/chat", json={"model": model, "stream": False, "messages": [msg]})
+            resp.raise_for_status()
+            return resp.json()["message"]["content"].strip()
+    raise ValueError(f"Unsupported DOC_LLM_PROVIDER '{prov}'. Use openai, anthropic, gemini, or ollama.")
+
+
 def summarize_with_ai(title, content, max_words=60):
     """Generate a concise section summary via the configured LLM provider. Returns (summary, provider, model) or None."""
     prov = detect_llm_provider()
@@ -181,58 +257,22 @@ def summarize_with_ai(title, content, max_words=60):
         "Focus on key facts, rules, APIs, numbers, and decisions. Do not add preamble.\n\n"
         f"Section: {title}\n\n{content[:12000]}"
     )
+    text = _call_llm(prov, model, prompt, max_tokens=220)
+    return text, prov, model
 
-    import httpx
 
-    with httpx.Client(timeout=45.0) as client:
-        if prov == "openai":
-            base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-            key = os.environ.get("OPENAI_API_KEY", "")
-            resp = client.post(
-                f"{base}/chat/completions",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
-            )
-            resp.raise_for_status()
-            text = resp.json()["choices"][0]["message"]["content"].strip()
-            return text, prov, model
-        if prov == "anthropic":
-            key = os.environ.get("ANTHROPIC_API_KEY", "")
-            resp = client.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "x-api-key": key,
-                    "anthropic-version": "2023-06-01",
-                    "Content-Type": "application/json",
-                },
-                json={"model": model, "max_tokens": 220, "messages": [{"role": "user", "content": prompt}]},
-            )
-            resp.raise_for_status()
-            blocks = resp.json().get("content", [])
-            text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
-            return text, prov, model
-        if prov == "gemini":
-            key = os.environ.get("GEMINI_API_KEY", "")
-            resp = client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": key},
-                json={"contents": [{"parts": [{"text": prompt}]}]},
-            )
-            resp.raise_for_status()
-            cands = resp.json().get("candidates", [])
-            parts = cands[0]["content"]["parts"] if cands else []
-            text = " ".join(p.get("text", "") for p in parts).strip()
-            return text, prov, model
-        if prov == "ollama":
-            host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-            resp = client.post(
-                f"{host}/api/chat",
-                json={"model": model, "stream": False, "messages": [{"role": "user", "content": prompt}]},
-            )
-            resp.raise_for_status()
-            text = resp.json()["message"]["content"].strip()
-            return text, prov, model
-    raise ValueError(f"Unsupported DOC_LLM_PROVIDER '{prov}'. Use openai, anthropic, gemini, or ollama.")
+def analyze_image_with_ai(image_b64, mime_type, prompt=""):
+    """Analyze an image/screenshot using the configured vision-capable LLM. Returns (text, provider, model) or None."""
+    prov = detect_llm_provider()
+    if not prov or not image_b64:
+        return None
+    model = vision_model_id(prov)
+    ask = prompt.strip() or (
+        "Analyze this image or screenshot accurately. Extract all visible text, numbers, statuses, "
+        "UI components/buttons, layout regions, and notable colors."
+    )
+    text = _call_llm(prov, model, ask, image_b64=image_b64, mime_type=mime_type, max_tokens=600)
+    return text, prov, model
 
 
 def payload_tokens(obj):
