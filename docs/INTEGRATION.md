@@ -339,11 +339,12 @@ Example Antigravity / remote client config:
 
 The server registers MCP `instructions` and `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so compatible agents automatically follow this flow:
 
-1. **Level 1 (`extract_document`)**: Pass a local file path or `file://` URI. Review `sections` (IDs, titles, pages, top keywords) and `notes`.
-2. **Level 2 (`search_document` / `get_document_summary`)**: Find relevant section IDs via BM25 search or read short summaries.
+1. **Level 1 (`extract_document` / `extract_folder`)**: Pass a file path, `file://` URI, or folder path. Review `sections` (IDs, titles, pages, token counts, top keywords) and `notes`.
+2. **Level 2 (`search_document` / `search_all_documents` / `get_document_summary`)**: Find relevant sections across one or many documents via `hybrid`, `semantic`, or `keyword` search, or read short extractive/AI summaries.
 3. **Level 3 (`get_document_section` / `get_document_page`)**: Fetch full content for only the required section or page. If `truncated: true`, call again with `offset` incremented by `len(content)` (e.g., `offset=6000`).
-4. **Version diffing (`compare_documents`)**: Pass two paths, filenames, or `doc_id`s to inspect `added_sections`, `removed_sections`, and `changed_sections`.
-5. **Scanned PDFs / images without OCR**: If `notes` reports OCR is unavailable, ask the agent to view the original file directly using multimodal vision.
+4. **Resources & Prompts**: Clients supporting MCP resources/prompts can read `doc://documents`, `doc://usage`, `doc://{doc_id}/outline`, `doc://{doc_id}/section/{section_id}`, `doc://{doc_id}/page/{page}`, or invoke `analyze_document`, `compare_versions`, and `search_knowledge_base`.
+5. **Version diffing (`compare_documents`)**: Pass two paths, filenames, or `doc_id`s to inspect `added_sections`, `removed_sections`, and `changed_sections`.
+6. **Scanned PDFs / images without OCR**: If `notes` reports OCR is unavailable, ask the agent to view the original file directly using multimodal vision.
 
 ---
 

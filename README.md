@@ -88,13 +88,30 @@ CLI options: `--transport {stdio,streamable-http,sse}`, `--host`, `--port`, `--p
 | Tool | Level | Purpose | Key Parameters |
 |---|---|---|---|
 | `extract_document` | 1 | Extract + cache by SHA-256 hash; return section outline, pages, token counts, keywords, notes | `path` (path or `file://` URI), `force=False`, `embed=False` |
+| `extract_folder` | 1 | Batch-extract supported files in a directory for multi-doc workflows | `folder`, `recursive=True`, `extensions=[]`, `force=False`, `embed=False`, `max_files=100` |
 | `get_document_summary` | 2 | Extractive or cached AI-written section summaries | `doc`, `section_id=""`, `ai=False` |
 | `search_document` | 2 | Hybrid BM25 + embedding search (`hybrid`, `semantic`, `keyword`) | `doc`, `query`, `top_k=5`, `mode="hybrid"` |
+| `search_all_documents` | 2 | Global BM25 + embedding search across all (or selected) cached docs | `query`, `docs=[]`, `top_k=10`, `mode="hybrid"` |
 | `get_document_section` | 3 | Full text of one section (by ID or title), paginated | `doc`, `section_id`, `max_chars=6000`, `offset=0` |
 | `get_document_page` | 3 | Text of one page / slide / sheet (1-based), paginated | `doc`, `page`, `max_chars=6000`, `offset=0` |
 | `compare_documents` | — | Added, removed, and changed sections with line diffs | `doc_a`, `doc_b` |
 | `list_documents` | — | List cached documents (`count` and `documents`) | — |
 | `get_token_usage` | — | Report delivered tokens vs full-document baseline & savings (`%`) | `doc=""`, `reset=False` |
+
+---
+
+## MCP Resources & Prompts
+
+- **Resources**:
+  - `doc://documents` — JSON index of cached documents
+  - `doc://usage` — Live token-usage & savings metrics
+  - `doc://{doc_id}/outline` — Level 1 metadata and section outline
+  - `doc://{doc_id}/section/{section_id}` — Markdown section text
+  - `doc://{doc_id}/page/{page}` — 1-based page/slide/sheet text
+- **Prompts**:
+  - `analyze_document(path, focus="")` — Guided 3-level progressive extraction workflow
+  - `compare_versions(doc_a, doc_b)` — Section-by-section version diffing workflow
+  - `search_knowledge_base(question, folder="")` — Multi-document extraction + cited search workflow
 
 ---
 

@@ -1,6 +1,8 @@
 """MCP server: progressive document context for AI coding agents.  Run: python server.py"""
 import argparse
+import json
 import os
+import urllib.parse
 from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
@@ -13,9 +15,10 @@ from processing import _query_tokens, compare, hybrid_search
 
 INSTRUCTIONS = (
     "Progressive document reader: use 3 levels to save context tokens. "
-    "(1) Call extract_document(path) first to get section outlines, pages, token counts, keywords, and notes. "
-    "(2) Use search_document (supports mode='hybrid', 'semantic', or 'keyword') or get_document_summary (optional ai=True) to locate relevant sections. "
+    "(1) Call extract_document(path) or extract_folder(folder) first to get section outlines, pages, token counts, keywords, and notes. "
+    "(2) Use search_document / search_all_documents (mode='hybrid', 'semantic', or 'keyword') or get_document_summary (optional ai=True) to locate relevant sections. "
     "(3) Call get_document_section or get_document_page only for needed parts (pass offset to paginate truncated results). "
+    "You can also read doc:// resources or use built-in prompts (analyze_document, compare_versions, search_knowledge_base). "
     "Call get_token_usage() to inspect token savings vs loading full documents. "
     "If notes indicate OCR is unavailable on an image or scanned PDF, inspect the original file with vision."
 )
@@ -45,6 +48,78 @@ def _sec(rec, section_id):
     raise ValueError(f"Section '{section_id}' not found. Valid ids: {[s['id'] for s in rec['sections']]}")
 
 
+def _outline(rec, cached=None, notes=None):
+    out = {
+        "doc_id": rec["doc_id"],
+        "filename": rec["name"],
+        "type": rec["type"],
+        "page_count": rec["metadata"].get("page_count"),
+        "total_tokens": store.doc_total_tokens(rec),
+        "notes": list(rec["notes"]) if notes is None else notes,
+        "sections": [
+            {
+                "id": s["id"],
+                "title": s["title"],
+                "pages": s["pages"],
+                "tokens": store.section_tokens(s),
+                "keywords": s["keywords"][:5],
+            }
+            for s in rec["sections"]
+        ],
+    }
+    if cached is not None:
+        out["cached"] = cached
+    return out
+
+
+def _search_records(records, query, top_k, mode, include_doc_fields=False):
+    if top_k <= 0:
+        raise ValueError("top_k must be positive.")
+    if mode not in ("hybrid", "semantic", "keyword"):
+        raise ValueError("mode must be 'hybrid', 'semantic', or 'keyword'.")
+
+    all_secs = []
+    extra_fields = [] if include_doc_fields else None
+    for rec in records:
+        for s in rec.get("sections", []):
+            all_secs.append(s)
+            if include_doc_fields:
+                extra_fields.append({"doc_id": rec["doc_id"], "filename": rec["name"]})
+
+    all_vecs, query_vec, note = None, None, None
+    prov = "none"
+    used_mode = mode
+    if mode != "keyword" and query.strip() and all_secs:
+        try:
+            all_vecs = []
+            for rec in records:
+                if rec.get("sections"):
+                    vecs, prov, _ = store.get_embeddings(rec)
+                    all_vecs.extend(vecs)
+            q_text = " ".join(_query_tokens(query)) if prov == "local-ngram" else query.strip()
+            if q_text:
+                query_vec = embed_texts([q_text])[0][0]
+        except Exception as exc:
+            if mode == "semantic":
+                raise
+            used_mode = "keyword"
+            prov = detect_embedding_provider()
+            note = f"Embedding search failed ({exc}); fell back to keyword BM25."
+            all_vecs = None
+
+    results = hybrid_search(
+        all_secs,
+        query,
+        sec_vecs=all_vecs,
+        query_vec=query_vec,
+        top_k=top_k,
+        mode=used_mode,
+        provider=prov,
+        extra_fields=extra_fields,
+    )
+    return results, used_mode, prov, note
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Extract Document", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def extract_document(
     path: Annotated[str, Field(description="Local file path or file:// URI (PDF, DOCX, XLSX, XLSM, PPTX, image, CSV, JSON, TXT, MD).")],
@@ -60,26 +135,63 @@ def extract_document(
             store.get_embeddings(rec)
         except Exception as exc:
             notes.append(f"embedding precomputation failed ({exc})")
-    out = {
-        "doc_id": rec["doc_id"],
-        "filename": rec["name"],
-        "type": rec["type"],
-        "cached": cached,
-        "page_count": rec["metadata"].get("page_count"),
-        "total_tokens": store.doc_total_tokens(rec),
-        "notes": notes,
-        "sections": [
-            {
-                "id": s["id"],
-                "title": s["title"],
-                "pages": s["pages"],
-                "tokens": store.section_tokens(s),
-                "keywords": s["keywords"][:5],
-            }
-            for s in rec["sections"]
-        ],
-    }
+    out = _outline(rec, cached=cached, notes=notes)
     store.record_usage("extract_document", [rec], out)
+    return out
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Extract Folder", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def extract_folder(
+    folder: Annotated[str, Field(description="Local directory path or file:// URI containing documents to extract.")],
+    recursive: Annotated[bool, Field(description="Recursively scan subdirectories (skips hidden/.git/node_modules/__pycache__/storage).")] = True,
+    extensions: Annotated[list[str], Field(description="Optional extension filter (e.g. ['pdf', 'md']); empty extracts all supported types.")] = [],
+    force: Annotated[bool, Field(description="Re-extract files even if already cached.")] = False,
+    embed: Annotated[bool, Field(description="Precompute and cache section embeddings for each extracted document.")] = False,
+    max_files: Annotated[int, Field(description="Maximum number of files to process per batch call.")] = 100,
+) -> dict:
+    """Batch-extract supported documents in a folder and cache them for multi-document search."""
+    root = store.resolve_folder(folder)
+    paths, total_matching = store.iter_supported_files(root, recursive=recursive, extensions=extensions, max_files=max_files)
+    docs, errors, recs = [], [], []
+    cached_count = 0
+    for p in paths:
+        try:
+            rec, cached = store.extract(p, force=force)
+            notes = list(rec["notes"])
+            if embed:
+                try:
+                    store.get_embeddings(rec)
+                except Exception as exc:
+                    notes.append(f"embedding precomputation failed ({exc})")
+            if cached:
+                cached_count += 1
+            recs.append(rec)
+            docs.append({
+                "doc_id": rec["doc_id"],
+                "filename": rec["name"],
+                "relative_path": str(p.relative_to(root)).replace("\\", "/"),
+                "type": rec["type"],
+                "cached": cached,
+                "sections_count": len(rec["sections"]),
+                "total_tokens": store.doc_total_tokens(rec),
+                "notes": notes,
+            })
+        except Exception as exc:
+            errors.append({"path": str(p), "error": str(exc)})
+
+    out = {
+        "folder": str(root),
+        "processed_count": len(docs),
+        "cached_count": cached_count,
+        "error_count": len(errors),
+        "total_matching": total_matching,
+        "truncated": total_matching > len(paths),
+        "total_tokens": sum(d["total_tokens"] for d in docs),
+        "documents": docs,
+        "errors": errors,
+    }
+    if recs:
+        store.record_usage("extract_folder", recs, out)
     return out
 
 
@@ -106,40 +218,36 @@ def search_document(
     mode: Annotated[str, Field(description="Search strategy: 'hybrid' (BM25 + embeddings), 'semantic' (embeddings only), or 'keyword' (BM25 only).")] = "hybrid",
 ) -> dict:
     """Hybrid BM25 + embedding search over sections. Returns ranked section ids with short snippets, not full content."""
-    if top_k <= 0:
-        raise ValueError("top_k must be positive.")
-    if mode not in ("hybrid", "semantic", "keyword"):
-        raise ValueError("mode must be 'hybrid', 'semantic', or 'keyword'.")
     rec = store.load(doc)
-    sec_vecs, query_vec, note = None, None, None
-    prov = "none"
-    used_mode = mode
-    if mode != "keyword" and query.strip() and rec["sections"]:
-        try:
-            sec_vecs, prov, _ = store.get_embeddings(rec)
-            q_text = " ".join(_query_tokens(query)) if prov == "local-ngram" else query.strip()
-            if q_text:
-                query_vec = embed_texts([q_text])[0][0]
-        except Exception as exc:
-            if mode == "semantic":
-                raise
-            used_mode = "keyword"
-            prov = detect_embedding_provider()
-            note = f"Embedding search failed ({exc}); fell back to keyword BM25."
-
-    results = hybrid_search(
-        rec["sections"],
-        query,
-        sec_vecs=sec_vecs,
-        query_vec=query_vec,
-        top_k=top_k,
-        mode=used_mode,
-        provider=prov,
-    )
+    results, used_mode, prov, note = _search_records([rec], query, top_k, mode, include_doc_fields=False)
     out = {"doc_id": rec["doc_id"], "query": query, "mode": used_mode, "embedding_provider": prov, "results": results}
     if note:
         out["note"] = note
     store.record_usage("search_document", [rec], out)
+    return out
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Search All Documents", **_RO.model_dump(exclude={"title"})))
+def search_all_documents(
+    query: Annotated[str, Field(description="Search keywords or natural-language question across cached documents.")],
+    docs: Annotated[list[str], Field(description="Optional list of doc_ids, filenames, or file paths to scope search; empty searches all cached documents.")] = [],
+    top_k: Annotated[int, Field(description="Maximum number of ranked sections to return across all searched documents.")] = 10,
+    mode: Annotated[str, Field(description="Search strategy: 'hybrid' (BM25 + embeddings), 'semantic' (embeddings only), or 'keyword' (BM25 only).")] = "hybrid",
+) -> dict:
+    """Search across multiple cached documents in one call using global BM25 + embedding fusion."""
+    records = store.load_all_docs(docs or None)
+    results, used_mode, prov, note = _search_records(records, query, top_k, mode, include_doc_fields=True)
+    out = {
+        "query": query,
+        "mode": used_mode,
+        "embedding_provider": prov,
+        "searched_docs": len(records),
+        "results": results,
+    }
+    if note:
+        out["note"] = note
+    if records:
+        store.record_usage("search_all_documents", records, out)
     return out
 
 
@@ -207,6 +315,81 @@ def get_token_usage(
 ) -> dict:
     """Measure delivered tokens vs full-document baseline tokens to quantify progressive context savings."""
     return store.get_usage(doc, reset)
+
+
+@mcp.resource("doc://documents", name="cached_documents", title="Cached Documents", description="List of all extracted documents in cache.", mime_type="application/json")
+def documents_resource() -> str:
+    docs = store.list_docs()
+    return json.dumps({"count": len(docs), "documents": docs}, ensure_ascii=False, indent=2)
+
+
+@mcp.resource("doc://usage", name="token_usage", title="Token Usage Metrics", description="Cumulative progressive-context token savings metrics.", mime_type="application/json")
+def usage_resource() -> str:
+    return json.dumps(store.get_usage(), ensure_ascii=False, indent=2)
+
+
+@mcp.resource("doc://{doc_id}/outline", name="document_outline", title="Document Outline", description="Level 1 metadata, section outline, and token counts for a cached document.", mime_type="application/json")
+def outline_resource(doc_id: str) -> str:
+    rec = store.load(urllib.parse.unquote(doc_id))
+    return json.dumps(_outline(rec), ensure_ascii=False, indent=2)
+
+
+@mcp.resource("doc://{doc_id}/section/{section_id}", name="document_section", title="Document Section", description="Full text of a specific document section.", mime_type="text/markdown")
+def section_resource(doc_id: str, section_id: str) -> str:
+    rec = store.load(urllib.parse.unquote(doc_id))
+    s = _sec(rec, urllib.parse.unquote(section_id))
+    return f"# {s['title']}\n\n{s['content']}".strip()
+
+
+@mcp.resource("doc://{doc_id}/page/{page}", name="document_page", title="Document Page", description="Full extracted text of a specific 1-based page, slide, or sheet.", mime_type="text/plain")
+def page_resource(doc_id: str, page: str) -> str:
+    rec = store.load(urllib.parse.unquote(doc_id))
+    if not rec["pages"]:
+        raise ValueError("This file type has no pages. Read doc://{doc_id}/section/{section_id} instead.")
+    if page not in rec["pages"]:
+        raise ValueError(f"Page {page} not found. Valid range: 1-{len(rec['pages'])}")
+    return rec["pages"][page]
+
+
+@mcp.prompt(name="analyze_document", title="Analyze Document Progressively", description="3-level progressive extraction workflow to inspect a document with minimal tokens.")
+def analyze_document_prompt(path: str, focus: str = "") -> str:
+    target = f" focusing specifically on: {focus}" if focus.strip() else ""
+    return (
+        f"Analyze the document at `{path}`{target} using progressive context extraction:\n"
+        f"1. Call `extract_document(path={path!r})` first to inspect the section outline, token counts, and notes.\n"
+        "2. If `notes` reports OCR is unavailable for an image or scanned PDF, inspect the original file with vision.\n"
+        + (f"3. Call `search_document` for `{focus}` (and `get_document_summary` if needed) to locate relevant sections.\n"
+           if focus.strip() else
+           "3. Call `get_document_summary` or `search_document` to identify the key sections worth reading.\n")
+        + "4. Call `get_document_section` / `get_document_page` only for the relevant sections (paginate with `offset` if `truncated=true`).\n"
+        "5. Summarize your findings concisely with section/page citations, then call `get_token_usage` to report token savings."
+    )
+
+
+@mcp.prompt(name="compare_versions", title="Compare Document Versions", description="Compare two document versions section-by-section and summarize key differences.")
+def compare_versions_prompt(doc_a: str, doc_b: str) -> str:
+    return (
+        f"Compare `{doc_a}` (baseline) against `{doc_b}` (updated):\n"
+        f"1. Call `compare_documents(doc_a={doc_a!r}, doc_b={doc_b!r})` to list added, removed, and changed sections.\n"
+        "2. For any changed section with `diff_truncated=true` or high impact, call `get_document_section` on both versions.\n"
+        "3. Present a structured summary grouped by Added, Removed, and Behavioral/Content Changes."
+    )
+
+
+@mcp.prompt(name="search_knowledge_base", title="Search All Extracted Documents", description="Search across all cached documents (or extract a folder first) to answer a question with citations.")
+def search_knowledge_base_prompt(question: str, folder: str = "") -> str:
+    prep = (
+        f"1. Call `extract_folder(folder={folder!r})` first to index all supported files in that directory.\n"
+        if folder.strip() else
+        "1. Call `list_documents()` to see which documents are already cached (extract any missing files/folders first).\n"
+    )
+    return (
+        f"Answer `{question}` across the document collection:\n"
+        + prep
+        + f"2. Call `search_all_documents(query={question!r}, mode='hybrid')` to locate the highest-ranked sections across all docs.\n"
+        "3. Call `get_document_section` only for the top matching `(doc_id, section_id)` hits.\n"
+        "4. Answer concisely and cite each source by filename, section title/ID, and page numbers."
+    )
 
 
 def main(argv=None):

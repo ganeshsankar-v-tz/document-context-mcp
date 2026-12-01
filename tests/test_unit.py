@@ -776,7 +776,7 @@ class StoreAndServerTests(unittest.TestCase):
                     init = await s.initialize()
                     self.assertTrue(init.instructions and "extract_document" in init.instructions)
                     tools = (await s.list_tools()).tools
-                    self.assertEqual(len(tools), 8)
+                    self.assertEqual(len(tools), 10)
                     for t in tools:
                         self.assertIsNotNone(t.annotations, f"Missing annotations on {t.name}")
                         self.assertFalse(t.annotations.destructiveHint)
@@ -821,7 +821,7 @@ class StoreAndServerTests(unittest.TestCase):
                     async with ClientSession(r, w) as s:
                         await s.initialize()
                         tools = sorted(t.name for t in (await s.list_tools()).tools)
-                        self.assertEqual(len(tools), 8)
+                        self.assertEqual(len(tools), 10)
                         listed = json.loads((await s.call_tool("list_documents", {})).content[0].text)
                         self.assertEqual(listed, {"count": 0, "documents": []})
 
@@ -1227,6 +1227,131 @@ class AiFeaturesTests(unittest.TestCase):
                     self.assertGreater(usage["baseline_full_tokens"], 50)
 
         asyncio.run(run_new())
+
+    def test_extract_folder_batch_filtering_and_errors(self):
+        docs_dir = self.tmp / "docs"
+        sub_dir = docs_dir / "nested"
+        skip_dir = docs_dir / ".git"
+        cache_dir = docs_dir / "storage"
+        sub_dir.mkdir(parents=True)
+        skip_dir.mkdir(parents=True)
+        cache_dir.mkdir(parents=True)
+
+        (docs_dir / "a.md").write_text("# Alpha\nKubernetes deployment architecture.", encoding="utf-8")
+        (sub_dir / "b.txt").write_text("Database migration checklist.", encoding="utf-8")
+        (sub_dir / "bad.json").write_text("{corrupt", encoding="utf-8")
+        (skip_dir / "ignored.md").write_text("# Secret\nShould be skipped.", encoding="utf-8")
+        (cache_dir / "ignored2.md").write_text("# Storage\nShould be skipped.", encoding="utf-8")
+
+        res = server.extract_folder(str(docs_dir), embed=True)
+        self.assertEqual(res["processed_count"], 2)
+        self.assertEqual(res["error_count"], 1)
+        self.assertEqual(res["total_matching"], 3)
+        self.assertFalse(res["truncated"])
+        names = {d["filename"] for d in res["documents"]}
+        self.assertEqual(names, {"a.md", "b.txt"})
+        self.assertTrue(res["errors"][0]["path"].endswith("bad.json"))
+
+        # Non-recursive + extension filter + max_files truncation
+        (docs_dir / "c.md").write_text("# Gamma\nExtra doc.", encoding="utf-8")
+        res_filt = server.extract_folder(str(docs_dir), recursive=False, extensions=["md"], max_files=1)
+        self.assertEqual(res_filt["processed_count"], 1)
+        self.assertEqual(res_filt["total_matching"], 2)
+        self.assertTrue(res_filt["truncated"])
+
+        with self.assertRaises(NotADirectoryError):
+            server.extract_folder(str(docs_dir / "a.md"))
+        with self.assertRaises(FileNotFoundError):
+            server.extract_folder(str(self.tmp / "missing_dir"))
+        with self.assertRaises(ValueError):
+            server.extract_folder(str(docs_dir), extensions=["exe"])
+
+    def test_search_all_documents_global_and_scoped(self):
+        # Empty cache returns clean empty result
+        empty = server.search_all_documents("anything")
+        self.assertEqual(empty["searched_docs"], 0)
+        self.assertEqual(empty["results"], [])
+
+        d1 = self.tmp / "auth.md"
+        d2 = self.tmp / "payments.md"
+        d1.write_text("# Overview\nUsers authenticate with hardware passkeys and OAuth.", encoding="utf-8")
+        d2.write_text("# Overview\nPayments retry failed UPI settlements automatically.", encoding="utf-8")
+        id1 = server.extract_document(str(d1))["doc_id"]
+        id2 = server.extract_document(str(d2))["doc_id"]
+
+        # Both docs have section id 's1' titled 'Overview'; results must distinguish doc_id and filename cleanly
+        hits_all = server.search_all_documents("passkeys", mode="hybrid")
+        self.assertEqual(hits_all["searched_docs"], 2)
+        self.assertEqual(hits_all["results"][0]["doc_id"], id1)
+        self.assertEqual(hits_all["results"][0]["filename"], "auth.md")
+
+        # Morphological semantic search across all docs
+        sem_all = server.search_all_documents("authenticating", mode="semantic")
+        self.assertEqual(sem_all["results"][0]["doc_id"], id1)
+
+        # Scoped search to payments doc only
+        scoped = server.search_all_documents("Overview", docs=[id2], mode="keyword")
+        self.assertEqual(scoped["searched_docs"], 1)
+        self.assertEqual(scoped["results"][0]["doc_id"], id2)
+
+    def test_mcp_resources_and_prompts_stdio(self):
+        import pymupdf
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        pdf_path = self.tmp / "guide.pdf"
+        with pymupdf.open() as doc:
+            p1 = doc.new_page()
+            p1.insert_text((72, 72), "1 Setup Guide", fontsize=16)
+            p1.insert_text((72, 100), "Install dependencies first.", fontsize=11)
+            doc.save(pdf_path)
+
+        env = dict(os.environ)
+        env["DOC_EXTRACTOR_HOME"] = str(self.tmp / "storage")
+
+        async def run_rp():
+            params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "server.py")], env=env)
+            async with stdio_client(params) as (r, w):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    ex = json.loads((await s.call_tool("extract_document", {"path": str(pdf_path)})).content[0].text)
+                    did = ex["doc_id"]
+
+                    res_uris = {str(item.uri) for item in (await s.list_resources()).resources}
+                    self.assertIn("doc://documents", res_uris)
+                    self.assertIn("doc://usage", res_uris)
+
+                    tpl_uris = {t.uriTemplate for t in (await s.list_resource_templates()).resourceTemplates}
+                    self.assertIn("doc://{doc_id}/outline", tpl_uris)
+                    self.assertIn("doc://{doc_id}/section/{section_id}", tpl_uris)
+                    self.assertIn("doc://{doc_id}/page/{page}", tpl_uris)
+
+                    docs_json = json.loads((await s.read_resource("doc://documents")).contents[0].text)
+                    self.assertEqual(docs_json["count"], 1)
+
+                    usage_json = json.loads((await s.read_resource("doc://usage")).contents[0].text)
+                    self.assertEqual(usage_json["total_calls"], 1)
+
+                    outline_json = json.loads((await s.read_resource(f"doc://{did}/outline")).contents[0].text)
+                    self.assertEqual(outline_json["filename"], "guide.pdf")
+
+                    # Read by URL-encoded section title and by page number
+                    sec_md = (await s.read_resource(f"doc://{did}/section/1%20Setup%20Guide")).contents[0].text
+                    self.assertIn("Install dependencies first.", sec_md)
+                    pg_txt = (await s.read_resource(f"doc://{did}/page/1")).contents[0].text
+                    self.assertIn("1 Setup Guide", pg_txt)
+
+                    prompts = {p.name for p in (await s.list_prompts()).prompts}
+                    self.assertEqual(prompts, {"analyze_document", "compare_versions", "search_knowledge_base"})
+
+                    p_an = await s.get_prompt("analyze_document", {"path": str(pdf_path), "focus": "setup"})
+                    self.assertIn("setup", p_an.messages[0].content.text)
+                    p_cmp = await s.get_prompt("compare_versions", {"doc_a": "v1.pdf", "doc_b": "v2.pdf"})
+                    self.assertIn("compare_documents", p_cmp.messages[0].content.text)
+                    p_kb = await s.get_prompt("search_knowledge_base", {"question": "auth", "folder": str(self.tmp)})
+                    self.assertIn("extract_folder", p_kb.messages[0].content.text)
+
+        asyncio.run(run_rp())
 
 
 if __name__ == "__main__":

@@ -98,14 +98,14 @@ def _bm25_scores(sections, q):
     avg = (sum(map(len, docs)) / N) if N else 1
     df = Counter(t for d in docs for t in set(d))
     scores = {}
-    for s, d in zip(sections, docs):
+    for idx, d in enumerate(docs):
         tf, score = Counter(d), 0.0
         for t in q:
             if tf[t]:
                 idf = math.log(1 + (N - df[t] + 0.5) / (df[t] + 0.5))
                 score += idf * tf[t] * 2.5 / (tf[t] + 1.5 * (0.25 + 0.75 * len(d) / (avg or 1)))
         if score > 0:
-            scores[s["id"]] = score
+            scores[idx] = score
     return scores
 
 
@@ -132,19 +132,29 @@ def search(sections, query, top_k=5):
     if not q:
         return []
     scores = _bm25_scores(sections, q)
-    ranked = sorted(((scores[s["id"]], s) for s in sections if s["id"] in scores), key=lambda x: -x[0])
+    ranked = sorted(((scores[idx], sections[idx]) for idx in scores), key=lambda x: -x[0])
     return [{"section_id": s["id"], "title": s["title"], "pages": s["pages"], "score": round(score, 3),
              "snippet": _snippet(s["content"], q)} for score, s in ranked[:top_k]]
 
 
-def hybrid_search(sections, query, sec_vecs=None, query_vec=None, top_k=5, mode="hybrid", provider="local-ngram"):
+def hybrid_search(sections, query, sec_vecs=None, query_vec=None, top_k=5, mode="hybrid", provider="local-ngram", extra_fields=None):
     """Search sections using keyword (BM25), semantic (cosine), or hybrid fusion."""
     if mode not in ("hybrid", "semantic", "keyword"):
         raise ValueError("mode must be 'hybrid', 'semantic', or 'keyword'.")
     if top_k <= 0 or not sections or not query or not query.strip():
         return []
     if mode == "keyword":
-        return [{**hit, "match_type": "keyword"} for hit in search(sections, query, top_k)]
+        q = _query_tokens(query)
+        if not q:
+            return []
+        scores = _bm25_scores(sections, q)
+        ranked_kw = sorted(((scores[idx], idx, sections[idx]) for idx in scores), key=lambda x: -x[0])
+        return [
+            {**(extra_fields[idx] if extra_fields else {}), "section_id": s["id"], "title": s["title"],
+             "pages": s["pages"], "score": round(score, 3), "match_type": "keyword",
+             "snippet": _snippet(s["content"], q)}
+            for score, idx, s in ranked_kw[:top_k]
+        ]
 
     q = _query_tokens(query)
     bm = _bm25_scores(sections, q) if mode == "hybrid" else {}
@@ -153,22 +163,23 @@ def hybrid_search(sections, query, sec_vecs=None, query_vec=None, top_k=5, mode=
 
     ranked = []
     for idx, s in enumerate(sections):
-        b_score = bm.get(s["id"], 0.0)
+        b_score = bm.get(idx, 0.0)
         sim = cosine_sim(query_vec, sec_vecs[idx]) if (query_vec and sec_vecs and idx < len(sec_vecs)) else 0.0
         if mode == "semantic":
             if sim >= min_sim:
-                ranked.append((sim, "semantic", s))
+                ranked.append((sim, "semantic", idx, s))
         else:
             if b_score > 0 or sim >= min_sim:
                 norm_bm = (b_score / max_bm) if max_bm > 0 else 0.0
                 fused = (0.6 * norm_bm + 0.4 * max(0.0, sim)) if max_bm > 0 else sim
                 mtype = "hybrid" if (b_score > 0 and sim >= min_sim) else ("keyword" if b_score > 0 else "semantic")
-                ranked.append((fused, mtype, s))
+                ranked.append((fused, mtype, idx, s))
 
     ranked.sort(key=lambda item: -item[0])
-    return [{"section_id": s["id"], "title": s["title"], "pages": s["pages"], "score": round(score, 3),
-             "match_type": mtype, "snippet": _snippet(s["content"], q)}
-            for score, mtype, s in ranked[:top_k]]
+    return [{**(extra_fields[idx] if extra_fields else {}), "section_id": s["id"], "title": s["title"],
+             "pages": s["pages"], "score": round(score, 3), "match_type": mtype,
+             "snippet": _snippet(s["content"], q)}
+            for score, mtype, idx, s in ranked[:top_k]]
 
 
 def _index_sections(secs):

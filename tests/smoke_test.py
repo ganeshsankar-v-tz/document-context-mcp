@@ -70,7 +70,7 @@ async def main():
                 await s.initialize()
                 tools = sorted(t.name for t in (await s.list_tools()).tools)
                 print("TOOLS:", tools)
-                assert len(tools) == 8
+                assert len(tools) == 10
 
                 async def call(name, args):
                     return await s.call_tool(name, args)
@@ -126,6 +126,10 @@ async def main():
                 listed = out(await call("list_documents", {}))
                 print("listed:", [d["name"] for d in listed["documents"]])
                 assert listed["count"] == 5
+
+                multi = out(await call("search_all_documents", {"query": "biometric refresh tokens"}))
+                print("multi  :", [(r["filename"], r["section_id"]) for r in multi["results"][:2]])
+                assert multi["searched_docs"] == 5 and multi["results"][0]["filename"] == "req_v2.pdf"
 
                 usage = out(await call("get_token_usage", {}))
                 print("usage  :", usage["baseline_full_tokens"], "->", usage["tokens_delivered"], f"saved={usage['tokens_saved']}")

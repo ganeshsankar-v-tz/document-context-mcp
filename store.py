@@ -21,8 +21,10 @@ from ai_features import (
     summarize_with_ai,
     token_counter_name,
 )
-from extractors import extract_file
+from extractors import HANDLERS, extract_file
 from processing import sectionize
+
+_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache", "storage"}
 
 _LOCKS_GUARD = threading.Lock()
 _DOC_LOCKS = {}
@@ -293,5 +295,64 @@ def list_docs():
     out = []
     for m in sorted(extracted_dir.glob("*.json")):
         r = json.loads(m.read_text(encoding="utf-8"))
-        out.append({"doc_id": r["doc_id"], "name": r["name"], "type": r["type"], "sections": len(r["sections"])})
+        out.append({"doc_id": r["doc_id"], "name": r["name"], "type": r["type"],
+                    "sections": len(r["sections"]), "total_tokens": doc_total_tokens(r)})
     return out
+
+
+def resolve_folder(raw):
+    p = _resolve_path(raw)
+    if not p.exists():
+        raise FileNotFoundError(f"Directory not found: {p}")
+    if not p.is_dir():
+        raise NotADirectoryError(f"Expected a directory path, got a file: {p}")
+    return p
+
+
+def iter_supported_files(folder, recursive=True, extensions=None, max_files=100):
+    """Return (selected_paths, total_matching) for supported files under folder."""
+    if max_files <= 0:
+        raise ValueError("max_files must be positive.")
+    if extensions:
+        allowed = set()
+        for ext in extensions:
+            norm = ext.lower().strip()
+            if not norm:
+                continue
+            if not norm.startswith("."):
+                norm = f".{norm}"
+            if norm not in HANDLERS:
+                raise ValueError(f"Unsupported extension '{norm}'. Supported: {', '.join(sorted(HANDLERS))}")
+            allowed.add(norm)
+        if not allowed:
+            allowed = set(HANDLERS)
+    else:
+        allowed = set(HANDLERS)
+
+    candidates = folder.rglob("*") if recursive else folder.glob("*")
+    matched = []
+    for p in candidates:
+        if not p.is_file() or p.suffix.lower() not in allowed:
+            continue
+        rel_parts = p.relative_to(folder).parts
+        if any(part in _SKIP_DIRS or part.startswith(".") for part in rel_parts):
+            continue
+        matched.append(p)
+    matched.sort(key=lambda item: str(item.relative_to(folder)).lower())
+    return matched[:max_files], len(matched)
+
+
+def load_all_docs(refs=None):
+    """Load target document records (all cached docs if refs is empty/None)."""
+    if refs:
+        recs, seen = [], set()
+        for ref in refs:
+            rec = load(ref)
+            if rec["doc_id"] not in seen:
+                seen.add(rec["doc_id"])
+                recs.append(rec)
+        return recs
+    extracted_dir = _extracted_dir()
+    if not extracted_dir.exists():
+        return []
+    return [json.loads(m.read_text(encoding="utf-8")) for m in sorted(extracted_dir.glob("*.json"))]
