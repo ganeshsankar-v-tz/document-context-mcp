@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -437,6 +438,19 @@ class ExtractorTests(unittest.TestCase):
             fake_pytesseract.image_to_string.side_effect = RuntimeError("tesseract missing")
             with mock.patch.dict(sys.modules, {"pytesseract": fake_pytesseract}):
                 self.assertIsNone(extractors._ocr(im))
+
+    @unittest.skipUnless(shutil.which("tesseract"), "tesseract binary not installed")
+    def test_live_tesseract_ocr_when_available(self):
+        import pymupdf
+
+        png_path = self.tmp / "ocr_sample.png"
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=400, height=120)
+            page.insert_text((30, 70), "HELLO WORLD 2026", fontsize=28)
+            page.get_pixmap(dpi=200).save(png_path)
+        res = extractors.extract_file(png_path)
+        self.assertIn("HELLO", res["pages"][1].upper())
+        self.assertEqual(res["notes"], [])
 
 
 class ProcessingTests(unittest.TestCase):

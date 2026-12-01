@@ -1,5 +1,7 @@
 # Document Context MCP (`document-context-mcp`)
 
+[![CI](https://github.com/ganeshsankar-v-tz/document-context-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/ganeshsankar-v-tz/document-context-mcp/actions/workflows/ci.yml)
+
 An MCP (Model Context Protocol) server that gives AI coding agents **progressive 3-level document reading** across PDF, Word, Excel, PowerPoint, images, CSV, JSON, Markdown, and plain text files.
 
 Instead of dumping an entire document into the LLM context window, the server extracts a file once, caches it by SHA-256 hash, and lets the agent retrieve only the outline, search hits, summaries, or exact sections/pages it needs.
