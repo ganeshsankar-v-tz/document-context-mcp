@@ -36,6 +36,11 @@ def _md_table(rows):
         return ""
     w = max(len(r) for r in rows)
     rows = [r + [""] * (w - len(r)) for r in rows]
+    keep = [c for c in range(w) if any(r[c] for r in rows)]
+    if not keep:
+        return ""
+    rows = [[r[c] for c in keep] for r in rows]
+    w = len(keep)
     out = ["| " + " | ".join(rows[0]) + " |", "|" + "---|" * w]
     out += ["| " + " | ".join(r) + " |" for r in rows[1:]]
     return "\n".join(out)

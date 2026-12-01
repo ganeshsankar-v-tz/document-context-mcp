@@ -68,6 +68,10 @@ class ExtractorTests(unittest.TestCase):
         # Heading should not be duplicated as body text, and table text should appear as markdown table only
         self.assertEqual(secs[1]["content"].count("Pro"), 1)
         self.assertIn("| Plan | Cost |", secs[1]["content"])
+        self.assertEqual(
+            extractors._md_table([["Plan", "", "Cost"], ["Pro", "", "$20"]]),
+            "| Plan | Cost |\n|---|---|\n| Pro | $20 |",
+        )
 
     def test_pdf_unmatched_toc_heuristic_headings_and_blank_page_no_ocr(self):
         import pymupdf
