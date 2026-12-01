@@ -20,10 +20,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import extractors
-import processing
-import server
-import store
+from document_context_mcp import extractors
+from document_context_mcp import processing
+from document_context_mcp import server
+from document_context_mcp import store
 
 
 class ExtractorTests(unittest.TestCase):
@@ -85,7 +85,7 @@ class ExtractorTests(unittest.TestCase):
             doc.set_toc([[1, "Bookmark Only", 1]])
             doc.save(toc_pdf)
 
-        with mock.patch("extractors._ocr", return_value=None):
+        with mock.patch("document_context_mcp.extractors._ocr", return_value=None):
             res = extractors.extract_file(toc_pdf)
         secs = processing.sectionize(res["blocks"])
         self.assertEqual(secs[0]["title"], "Bookmark Only")
@@ -123,7 +123,7 @@ class ExtractorTests(unittest.TestCase):
             doc.save(pdf_path)
 
         ocr_outputs = iter(["Scanned line one\nScanned line two", "Full scanned body paragraph from OCR."])
-        with mock.patch("extractors._ocr", side_effect=lambda _img: next(ocr_outputs)):
+        with mock.patch("document_context_mcp.extractors._ocr", side_effect=lambda _img: next(ocr_outputs)):
             res = extractors.extract_file(pdf_path)
 
         self.assertEqual(res["notes"], ["page 1 read with OCR", "page 2 read with OCR"])
@@ -299,7 +299,7 @@ class ExtractorTests(unittest.TestCase):
         png_path = self.tmp / "blank.png"
         with Image.new("RGB", (120, 80), color="white") as im:
             im.save(png_path)
-        with mock.patch("extractors._ocr", return_value=None):
+        with mock.patch("document_context_mcp.extractors._ocr", return_value=None):
             res = extractors.extract_file(png_path)
         self.assertEqual(res["metadata"]["width"], 120)
         self.assertEqual(res["metadata"]["height"], 80)
@@ -309,7 +309,7 @@ class ExtractorTests(unittest.TestCase):
             img_path = self.tmp / f"sample{ext}"
             with Image.new("RGB", (64, 48), color="black") as im:
                 im.save(img_path)
-            with mock.patch("extractors._ocr", return_value=f"Detected {ext}"):
+            with mock.patch("document_context_mcp.extractors._ocr", return_value=f"Detected {ext}"):
                 res_ocr = extractors.extract_file(img_path)
             self.assertEqual(res_ocr["notes"], [])
             self.assertEqual(res_ocr["pages"][1], f"Detected {ext}")
@@ -1051,7 +1051,7 @@ class AiFeaturesTests(unittest.TestCase):
             server.search_document(did, "authenticating", mode="invalid")
 
     def test_neural_embedding_providers_and_hybrid_fallback(self):
-        import ai_features
+        from document_context_mcp import ai_features
 
         md = self.tmp / "vecs.md"
         md.write_text("# Security\nZero trust gateway.\n\n# Cooking\nSimmer pasta sauce.\n", encoding="utf-8")

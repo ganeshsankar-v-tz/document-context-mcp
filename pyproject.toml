@@ -35,7 +35,8 @@ Homepage = "https://github.com/ganeshsankar-v-tz/document-context-mcp"
 Repository = "https://github.com/ganeshsankar-v-tz/document-context-mcp"
 
 [project.scripts]
-document-context-mcp = "server:main"
+document-context-mcp = "document_context_mcp.server:main"
 
 [tool.setuptools]
-py-modules = ["server", "store", "extractors", "processing", "ai_features"]
+packages = ["document_context_mcp"]
+license-files = ["LICENSE", "NOTICE"]

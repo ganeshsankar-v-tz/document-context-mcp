@@ -14,8 +14,8 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md requirements.txt LICENSE ./
-COPY ai_features.py extractors.py processing.py server.py store.py ./
+COPY pyproject.toml README.md requirements.txt LICENSE NOTICE ./
+COPY document_context_mcp/ ./document_context_mcp/
 
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir ".[tokens]" \

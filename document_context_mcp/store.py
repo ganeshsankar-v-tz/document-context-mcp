@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from ai_features import (
+from document_context_mcp.ai_features import (
     count_tokens,
     detect_embedding_provider,
     detect_llm_provider,
@@ -23,8 +23,8 @@ from ai_features import (
     summarize_with_ai,
     token_counter_name,
 )
-from extractors import EXT_ALIASES, HANDLERS, extract_file, sniff_extension
-from processing import sectionize
+from document_context_mcp.extractors import EXT_ALIASES, HANDLERS, extract_file, sniff_extension
+from document_context_mcp.processing import sectionize
 
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache", "storage"}
 
@@ -45,9 +45,9 @@ def _base_dir():
     env_home = os.environ.get("DOC_EXTRACTOR_HOME")
     if env_home:
         return Path(env_home).expanduser()
-    pkg_dir = Path(__file__).parent
-    if ((pkg_dir / "requirements.txt").exists() or (pkg_dir / "pyproject.toml").exists()) and os.access(pkg_dir, os.W_OK):
-        return pkg_dir / "storage"
+    repo_dir = Path(__file__).resolve().parent.parent
+    if ((repo_dir / "requirements.txt").exists() or (repo_dir / "pyproject.toml").exists()) and os.access(repo_dir, os.W_OK):
+        return repo_dir / "storage"
     return Path.home() / ".cache" / "document-context-mcp"
 
 

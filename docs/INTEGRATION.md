@@ -45,9 +45,14 @@ python -c "import sys; print(sys.executable)"
 
 ```bash
 pip install -e .
-# Now runnable anywhere as:
+# Now runnable anywhere as either of:
 document-context-mcp
+python -m document_context_mcp
 ```
+
+The server lives in the `document_context_mcp` package. The `server.py` at the repo root is a thin
+launcher kept so that existing configs pointing at `<repo>/server.py` keep working from a clone; it is
+not part of the installed distribution.
 
 ### Option C: `uv` / `uvx` (No Global Environment Changes)
 

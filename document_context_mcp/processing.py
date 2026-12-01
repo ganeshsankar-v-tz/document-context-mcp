@@ -4,7 +4,7 @@ import math
 import re
 from collections import Counter
 
-from ai_features import cosine_sim, count_tokens
+from document_context_mcp.ai_features import cosine_sim, count_tokens
 
 STOP = set("""the and for with that this from are was were will have has not but you your can all any may must should
 shall into than then them they their there which when what where who how its also use used using each per via one two

@@ -1,0 +1,61 @@
+document-context-mcp
+Copyright (c) 2026 Ganeshsankar V
+
+This product is licensed under the MIT License. See LICENSE for the full text.
+
+================================================================================
+IMPORTANT: AGPL-3.0 dependency (PyMuPDF)
+================================================================================
+
+PDF support in this project is built on PyMuPDF (https://pymupdf.readthedocs.io),
+which is distributed by Artifex Software under a dual license:
+
+    GNU Affero General Public License v3.0  -OR-  a commercial Artifex license
+
+PyMuPDF is NOT bundled with this project; pip installs it from PyPI as a separate
+package, and it remains under its own license. The MIT license of this project
+applies only to the files in this repository.
+
+However, the AGPL is a strong copyleft license, and section 13 extends its source
+disclosure requirement to software made available to users over a network. Because
+this project is an MCP server that is explicitly documented for network-exposed
+deployment (Docker image, `--transport streamable-http`, `--transport sse`), the
+combination you deploy may fall under those obligations even though this project's
+own code does not.
+
+In practice:
+
+  * Running it locally over stdio for your own use carries no distribution or
+    network-service obligation.
+
+  * Redistributing a combined work (for example, publishing a Docker image that
+    bundles PyMuPDF), or offering it as a hosted service to other users, means the
+    AGPL applies to that combination. You must then either release the complete
+    corresponding source of that combination under the AGPL, or obtain a commercial
+    license for PyMuPDF from Artifex.
+
+  * If you need a fully permissive stack, omit PyMuPDF. Every other format handler
+    (DOCX, XLSX/XLSM, PPTX, CSV, JSON, Markdown, plain text, and images) works
+    without it; only PDF extraction depends on PyMuPDF.
+
+Consult your own counsel for your specific deployment. This notice is a pointer to
+the licenses involved, not legal advice.
+
+================================================================================
+Third-party dependencies
+================================================================================
+
+    Package        License
+    -------------  -----------------------------------------------------
+    pymupdf        AGPL-3.0-or-later OR Artifex Commercial  (see above)
+    mcp            MIT
+    httpx          BSD-3-Clause
+    python-docx    MIT
+    python-pptx    MIT
+    openpyxl       MIT
+    pillow         MIT-CMU
+    pytesseract    Apache-2.0
+    tiktoken       MIT  (optional, `[tokens]` extra)
+
+Tesseract OCR, invoked through pytesseract, is a separate system binary licensed
+under Apache-2.0. It is not installed by pip and is optional.

@@ -61,6 +61,20 @@ See the full **[Multi-Agent Integration Guide](docs/INTEGRATION.md)** for ready-
 
 ### Minimal `stdio` Config (Claude Desktop / Cursor / Antigravity / Windsurf)
 
+After `pip install document-context-mcp`:
+
+```json
+{
+  "mcpServers": {
+    "document-context": {
+      "command": "document-context-mcp"
+    }
+  }
+}
+```
+
+From a clone, point at the launcher script (or use `python -m document_context_mcp`):
+
 ```json
 {
   "mcpServers": {
@@ -77,9 +91,15 @@ See the full **[Multi-Agent Integration Guide](docs/INTEGRATION.md)** for ready-
 ### Streamable HTTP / Remote Mode
 
 ```bash
-python server.py --transport streamable-http --host 127.0.0.1 --port 8000
+document-context-mcp --transport streamable-http --host 127.0.0.1 --port 8000
+# From a clone, without installing: python server.py --transport streamable-http ...
 # Endpoint: http://127.0.0.1:8000/mcp
 ```
+
+> **⚠️ HTTP mode has no authentication and no path sandbox.** Any client that can reach the endpoint can read
+> any file the server process can read. Keep the bind address on `127.0.0.1` (the default), or put it behind
+> an authenticating reverse proxy. The Docker image binds `0.0.0.0` because a container has to — publish the
+> port only to trusted networks.
 
 CLI options: `--transport {stdio,streamable-http,sse}`, `--host`, `--port`, `--path`, `--stateless` (also configurable via `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_PATH`).
 
@@ -148,4 +168,14 @@ docker run -p 8000:8000 -v /path/to/docs:/docs:ro -v doc_cache:/data document-co
 
 ## License
 
-[MIT](LICENSE)
+This project is [MIT](LICENSE) licensed.
+
+> **⚠️ PDF support depends on AGPL-3.0 software.** [PyMuPDF](https://pymupdf.readthedocs.io) is dual-licensed
+> (AGPL-3.0 **or** a commercial Artifex license). It is a separate PyPI package, not bundled here, and this
+> project's own code stays MIT — but AGPL §13 extends source disclosure to software offered to users *over a
+> network*. Since this server is explicitly documented for network deployment (Docker, `--transport
+> streamable-http`), **hosting it for other users, or redistributing an image that bundles PyMuPDF, puts that
+> combination under the AGPL** unless you hold a commercial PyMuPDF license. Running it locally over `stdio`
+> for yourself carries no such obligation. If you need a fully permissive stack, install without `pymupdf` —
+> every other format (DOCX, XLSX, PPTX, CSV, JSON, Markdown, text, images) works without it; only PDF
+> extraction requires it. See [NOTICE](NOTICE) for the full dependency license inventory.

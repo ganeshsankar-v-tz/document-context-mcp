@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ai_features import count_tokens
-import extractors
+from document_context_mcp.ai_features import count_tokens
+from document_context_mcp import extractors
 
 
 def _build_corpus(work: Path):
