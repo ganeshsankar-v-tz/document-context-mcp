@@ -87,26 +87,26 @@ CLI options: `--transport {stdio,streamable-http,sse}`, `--host`, `--port`, `--p
 
 | Tool | Level | Purpose | Key Parameters |
 |---|---|---|---|
-| `extract_document` | 1 | Extract + cache by SHA-256 hash; return section outline, pages, keywords, notes | `path` (path or `file://` URI), `force=False` |
-| `get_document_summary` | 2 | Short extractive summaries (whole doc or one section) | `doc`, `section_id=""` |
-| `search_document` | 2 | BM25 keyword search returning ranked section IDs and snippets | `doc`, `query`, `top_k=5` |
+| `extract_document` | 1 | Extract + cache by SHA-256 hash; return section outline, pages, token counts, keywords, notes | `path` (path or `file://` URI), `force=False`, `embed=False` |
+| `get_document_summary` | 2 | Extractive or cached AI-written section summaries | `doc`, `section_id=""`, `ai=False` |
+| `search_document` | 2 | Hybrid BM25 + embedding search (`hybrid`, `semantic`, `keyword`) | `doc`, `query`, `top_k=5`, `mode="hybrid"` |
 | `get_document_section` | 3 | Full text of one section (by ID or title), paginated | `doc`, `section_id`, `max_chars=6000`, `offset=0` |
 | `get_document_page` | 3 | Text of one page / slide / sheet (1-based), paginated | `doc`, `page`, `max_chars=6000`, `offset=0` |
 | `compare_documents` | — | Added, removed, and changed sections with line diffs | `doc_a`, `doc_b` |
 | `list_documents` | — | List cached documents (`count` and `documents`) | — |
+| `get_token_usage` | — | Report delivered tokens vs full-document baseline & savings (`%`) | `doc=""`, `reset=False` |
 
 ---
 
-## Configuration & Caching
+## Configuration & AI Providers
 
-- **Cache directory**: Defaults to `storage/extracted/` when running from a repo checkout, or `~/.cache/document-context-mcp/extracted/` when installed as a package. Override with `DOC_EXTRACTOR_HOME`.
-- **Automatic invalidation**: Document IDs include an 8-character SHA-256 prefix (`<slug>-<hash8>`), so modifying a file automatically creates a fresh cache entry.
+- **Cache directory**: Defaults to `storage/` (`extracted/`, `embeddings/`, `summaries/`, `usage.json`) in a repo checkout, or `~/.cache/document-context-mcp/` when installed as a package. Override with `DOC_EXTRACTOR_HOME`.
+- **Automatic invalidation**: Document IDs include an 8-character SHA-256 prefix (`<slug>-<hash8>`), so modifying a file creates a fresh cache entry automatically.
+- **Embeddings (semantic & hybrid search)**:
+  - Works offline out of the box using deterministic subword + bigram feature vectors (`local-ngram`).
+  - Automatically upgrades to neural embeddings when `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `OLLAMA_HOST` is set (or explicitly via `DOC_EMBEDDING_PROVIDER` and `DOC_EMBEDDING_MODEL`).
+- **AI-written summaries (`ai=True`)**:
+  - Uses `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OLLAMA_HOST` (override with `DOC_LLM_PROVIDER` and `DOC_LLM_MODEL`), caches results per section/model, and falls back cleanly to extractive summaries if unconfigured.
+- **Token-usage measurement**:
+  - Uses `tiktoken` (`cl100k_base`) if installed (`pip install -e ".[tokens]"`), otherwise falls back to a deterministic local BPE estimator.
 - **Tesseract path override**: Set `TESSERACT_CMD` if `tesseract` is outside `PATH`.
-
----
-
-## Next Stages
-
-- Semantic search with embeddings
-- AI-written section summaries
-- Token-usage measurement

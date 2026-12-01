@@ -776,7 +776,7 @@ class StoreAndServerTests(unittest.TestCase):
                     init = await s.initialize()
                     self.assertTrue(init.instructions and "extract_document" in init.instructions)
                     tools = (await s.list_tools()).tools
-                    self.assertEqual(len(tools), 7)
+                    self.assertEqual(len(tools), 8)
                     for t in tools:
                         self.assertIsNotNone(t.annotations, f"Missing annotations on {t.name}")
                         self.assertFalse(t.annotations.destructiveHint)
@@ -821,7 +821,7 @@ class StoreAndServerTests(unittest.TestCase):
                     async with ClientSession(r, w) as s:
                         await s.initialize()
                         tools = sorted(t.name for t in (await s.list_tools()).tools)
-                        self.assertEqual(len(tools), 7)
+                        self.assertEqual(len(tools), 8)
                         listed = json.loads((await s.call_tool("list_documents", {})).content[0].text)
                         self.assertEqual(listed, {"count": 0, "documents": []})
 
@@ -985,6 +985,248 @@ class StoreAndServerTests(unittest.TestCase):
                     self.assertIn("module_27", c1["content"] + c2["content"])
 
         asyncio.run(run_big())
+
+
+class AiFeaturesTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self._old_env = dict(os.environ)
+        os.environ["DOC_EXTRACTOR_HOME"] = str(self.tmp / "storage")
+        for var in (
+            "DOC_EMBEDDING_PROVIDER", "DOC_EMBEDDING_MODEL", "DOC_LLM_PROVIDER", "DOC_LLM_MODEL",
+            "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OLLAMA_HOST",
+        ):
+            os.environ.pop(var, None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._old_env)
+        self._td.cleanup()
+
+    def test_local_ngram_semantic_and_hybrid_search(self):
+        md = self.tmp / "auth.md"
+        md.write_text(
+            "# Authentication Rules\nUsers authenticate using biometric credentials and refresh tokens.\n\n"
+            "# Billing Cycles\nMonthly invoices settle through bank transfer.\n",
+            encoding="utf-8",
+        )
+        ex = server.extract_document(str(md), embed=True)
+        did = ex["doc_id"]
+        self.assertGreater(ex["total_tokens"], 0)
+        self.assertTrue((store._base_dir() / "embeddings" / f"{did}.json").exists())
+        # Embedding cache must not pollute list_documents()
+        self.assertEqual(server.list_documents()["count"], 1)
+
+        # Morphological query 'authenticating' matches via local-ngram semantic vectors, even when exact keyword misses
+        self.assertEqual(server.search_document(did, "authenticating", mode="keyword")["results"], [])
+        sem = server.search_document(did, "authenticating", mode="semantic")
+        self.assertEqual(sem["embedding_provider"], "local-ngram")
+        self.assertEqual(sem["results"][0]["section_id"], "s1")
+
+        hyb = server.search_document(did, "authenticating", mode="hybrid")
+        self.assertEqual(hyb["results"][0]["section_id"], "s1")
+        self.assertEqual(hyb["results"][0]["match_type"], "semantic")
+
+        with self.assertRaises(ValueError):
+            server.search_document(did, "authenticating", mode="invalid")
+
+    def test_neural_embedding_providers_and_hybrid_fallback(self):
+        import ai_features
+
+        md = self.tmp / "vecs.md"
+        md.write_text("# Security\nZero trust gateway.\n\n# Cooking\nSimmer pasta sauce.\n", encoding="utf-8")
+        did = server.extract_document(str(md))["doc_id"]
+
+        def make_client_cls(handler):
+            class _FakeResp:
+                def __init__(self, payload):
+                    self._payload = payload
+
+                def raise_for_status(self):
+                    return None
+
+                def json(self):
+                    return self._payload
+
+            class _FakeClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def post(self, url, **kwargs):
+                    return _FakeResp(handler(url, kwargs))
+
+            return _FakeClient
+
+        # OpenAI provider
+        def openai_handler(_url, kwargs):
+            inputs = kwargs["json"]["input"]
+            data = []
+            for idx, txt in enumerate(inputs):
+                vec = [1.0, 0.0] if ("Security" in txt or "login" in txt) else [0.0, 1.0]
+                data.append({"index": idx, "embedding": vec})
+            return {"data": data}
+
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+            with mock.patch("httpx.Client", make_client_cls(openai_handler)):
+                res = server.search_document(did, "login", mode="semantic")
+                self.assertEqual(res["embedding_provider"], "openai")
+                self.assertEqual(res["results"][0]["section_id"], "s1")
+
+        # Gemini provider
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "gm-test"}):
+            def gemini_handler(_url, kwargs):
+                embs = []
+                for req in kwargs["json"]["requests"]:
+                    txt = req["content"]["parts"][0]["text"]
+                    embs.append({"values": [1.0, 0.0] if ("Security" in txt or "gateway" in txt) else [0.0, 1.0]})
+                return {"embeddings": embs}
+
+            with mock.patch("httpx.Client", make_client_cls(gemini_handler)):
+                vecs, prov, _ = ai_features.embed_texts(["Security", "Cooking"])
+                self.assertEqual(prov, "gemini")
+                self.assertEqual(vecs[0], [1.0, 0.0])
+
+        # Ollama provider + hybrid fallback when API fails
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:11434"}):
+            def fail_handler(_url, _kwargs):
+                raise ConnectionError("ollama down")
+
+            with mock.patch("httpx.Client", make_client_cls(fail_handler)):
+                hyb = server.search_document(did, "gateway", mode="hybrid")
+                self.assertEqual(hyb["mode"], "keyword")
+                self.assertIn("note", hyb)
+                self.assertEqual(hyb["results"][0]["section_id"], "s1")
+
+    def test_ai_summaries_cached_multi_provider_and_fallback(self):
+        md = self.tmp / "sum.md"
+        md.write_text("# API Design\nUse REST endpoints with bearer JWT tokens and 429 rate limiting.\n", encoding="utf-8")
+        did = server.extract_document(str(md))["doc_id"]
+
+        # Unconfigured LLM falls back cleanly to extractive
+        fb = server.get_document_summary(did, ai=True)
+        self.assertEqual(fb["summary_type"], "extractive")
+        self.assertIn("No LLM provider configured", fb["note"])
+
+        call_count = 0
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                nonlocal call_count
+                call_count += 1
+
+                class _R:
+                    def raise_for_status(self):
+                        return None
+
+                    def json(self):
+                        if "anthropic" in url:
+                            return {"content": [{"type": "text", "text": "Anthropic concise summary."}]}
+                        if "generativelanguage" in url:
+                            return {"candidates": [{"content": {"parts": [{"text": "Gemini concise summary."}]}}]}
+                        if "/api/chat" in url:
+                            return {"message": {"content": "Ollama concise summary."}}
+                        return {"choices": [{"message": {"content": "OpenAI concise summary."}}]}
+
+                return _R()
+
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
+            with mock.patch("httpx.Client", _FakeClient):
+                s1 = server.get_document_summary(did, ai=True)
+                s2 = server.get_document_summary(did, ai=True)  # cached hit
+        self.assertEqual(s1["summary_type"], "ai")
+        self.assertEqual(s1["summaries"][0]["summary"], "OpenAI concise summary.")
+        self.assertEqual(s2["summaries"][0]["summary"], "OpenAI concise summary.")
+        self.assertEqual(call_count, 1)
+
+        # Verify Anthropic, Gemini, Ollama formatting
+        for env_patch, expected in [
+            ({"ANTHROPIC_API_KEY": "ant-test"}, "Anthropic concise summary."),
+            ({"GEMINI_API_KEY": "gem-test"}, "Gemini concise summary."),
+            ({"OLLAMA_HOST": "http://127.0.0.1:11434"}, "Ollama concise summary."),
+        ]:
+            with mock.patch.dict(os.environ, env_patch):
+                with mock.patch("httpx.Client", _FakeClient):
+                    res = server.get_document_summary(did, ai=True)
+                    self.assertEqual(res["summaries"][0]["summary"], expected)
+
+    def test_token_usage_measurement_savings_and_reset(self):
+        md = self.tmp / "long_spec.md"
+        sections_txt = "\n\n".join(
+            f"# Module {i}\n" + ("Detailed architecture specification sentence with configuration rules. " * 15)
+            for i in range(1, 7)
+        )
+        md.write_text(sections_txt, encoding="utf-8")
+
+        ex = server.extract_document(str(md))
+        did = ex["doc_id"]
+        self.assertGreater(ex["total_tokens"], 500)
+        server.search_document(did, "module_none", mode="keyword")
+        server.get_document_section(did, "s1", max_chars=200)
+
+        u_all = server.get_token_usage()
+        self.assertEqual(u_all["total_calls"], 3)
+        self.assertEqual(u_all["baseline_full_tokens"], ex["total_tokens"])
+        self.assertGreater(u_all["tokens_saved"], 0)
+        self.assertGreater(u_all["savings_percent"], 0.0)
+        self.assertIn("get_document_section", u_all["by_tool"])
+
+        u_doc = server.get_token_usage(doc=did)
+        self.assertEqual(u_doc["doc_id"], did)
+        self.assertEqual(u_doc["calls"], 3)
+
+        u_reset = server.get_token_usage(reset=True)
+        self.assertTrue(u_reset["reset"])
+        self.assertEqual(u_reset["total_calls"], 0)
+
+    def test_mcp_stdio_all_new_features(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        md = self.tmp / "mcp_next.md"
+        md.write_text(
+            "# Auth Flow\nUsers authenticate with hardware security keys.\n\n"
+            "# Retention\nAudit logs are retained for 90 days.\n" + ("Archive policy details. " * 40),
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env["DOC_EXTRACTOR_HOME"] = str(self.tmp / "storage")
+
+        async def run_new():
+            params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "server.py")], env=env)
+            async with stdio_client(params) as (r, w):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    ex = json.loads((await s.call_tool("extract_document", {"path": str(md), "embed": True})).content[0].text)
+                    did = ex["doc_id"]
+                    self.assertGreater(ex["total_tokens"], 50)
+
+                    sem = json.loads((await s.call_tool("search_document", {"doc": did, "query": "authenticating", "mode": "semantic"})).content[0].text)
+                    self.assertEqual(sem["results"][0]["section_id"], "s1")
+
+                    ai_fb = json.loads((await s.call_tool("get_document_summary", {"doc": did, "ai": True})).content[0].text)
+                    self.assertEqual(ai_fb["summary_type"], "extractive")
+
+                    usage = json.loads((await s.call_tool("get_token_usage", {"doc": did})).content[0].text)
+                    self.assertEqual(usage["calls"], 3)
+                    self.assertGreater(usage["baseline_full_tokens"], 50)
+
+        asyncio.run(run_new())
 
 
 if __name__ == "__main__":

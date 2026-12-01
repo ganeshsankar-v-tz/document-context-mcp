@@ -10,6 +10,17 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from ai_features import (
+    count_tokens,
+    detect_embedding_provider,
+    detect_llm_provider,
+    embed_texts,
+    embedding_model_id,
+    llm_model_id,
+    payload_tokens,
+    summarize_with_ai,
+    token_counter_name,
+)
 from extractors import extract_file
 from processing import sectionize
 
@@ -26,14 +37,38 @@ def _doc_lock(key):
         return lock
 
 
-def _extracted_dir():
+def _base_dir():
     env_home = os.environ.get("DOC_EXTRACTOR_HOME")
     if env_home:
-        return Path(env_home).expanduser() / "extracted"
+        return Path(env_home).expanduser()
     pkg_dir = Path(__file__).parent
     if ((pkg_dir / "requirements.txt").exists() or (pkg_dir / "pyproject.toml").exists()) and os.access(pkg_dir, os.W_OK):
-        return pkg_dir / "storage" / "extracted"
-    return Path.home() / ".cache" / "document-context-mcp" / "extracted"
+        return pkg_dir / "storage"
+    return Path.home() / ".cache" / "document-context-mcp"
+
+
+def _extracted_dir():
+    return _base_dir() / "extracted"
+
+
+def _atomic_write_json(target: Path, obj):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        for attempt in range(3):
+            try:
+                os.replace(tmp_name, target)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.02)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def _resolve_path(raw):
@@ -56,6 +91,16 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def section_tokens(sec):
+    return sec.get("tokens") if "tokens" in sec else count_tokens(sec.get("content", ""))
+
+
+def doc_total_tokens(rec):
+    if "total_tokens" in rec.get("metadata", {}):
+        return rec["metadata"]["total_tokens"]
+    return sum(section_tokens(s) for s in rec.get("sections", []))
+
+
 def extract(path, force=False):
     """Return (record, cached). Re-extracts only if the file content changed."""
     p = _resolve_path(path)
@@ -72,27 +117,151 @@ def extract(path, force=False):
         if cache.exists() and not force:
             return json.loads(cache.read_text(encoding="utf-8")), True
         data = extract_file(p)
-        rec = {"doc_id": doc_id, "name": p.name, "path": str(p), "hash": digest, "type": data["metadata"]["type"],
-               "metadata": data["metadata"], "notes": data["notes"], "pages": {str(k): v for k, v in data["pages"].items()},
-               "sections": sectionize(data["blocks"]), "extracted_at": int(time.time())}
-        extracted_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=extracted_dir, suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(rec, f, ensure_ascii=False)
-            for attempt in range(3):
-                try:
-                    os.replace(tmp_name, cache)
-                    break
-                except PermissionError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(0.02)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
+        sections = sectionize(data["blocks"])
+        metadata = dict(data["metadata"])
+        metadata["total_tokens"] = sum(section_tokens(s) for s in sections)
+        rec = {"doc_id": doc_id, "name": p.name, "path": str(p), "hash": digest, "type": metadata["type"],
+               "metadata": metadata, "notes": data["notes"], "pages": {str(k): v for k, v in data["pages"].items()},
+               "sections": sections, "extracted_at": int(time.time())}
+        _atomic_write_json(cache, rec)
         return rec, False
+
+
+def get_embeddings(rec):
+    """Return (vectors, provider, model), caching embeddings per document + provider/model."""
+    secs = rec.get("sections", [])
+    prov = detect_embedding_provider()
+    model = embedding_model_id(prov)
+    if not secs:
+        return [], prov, model
+
+    emb_path = _base_dir() / "embeddings" / f"{rec['doc_id']}.json"
+    with _doc_lock(str(emb_path)):
+        if emb_path.exists():
+            cached = json.loads(emb_path.read_text(encoding="utf-8"))
+            if cached.get("provider") == prov and cached.get("model") == model and len(cached.get("vectors", [])) == len(secs):
+                return cached["vectors"], prov, model
+
+        texts = [f"{s['title']}\n{s['content']}".strip() for s in secs]
+        vecs, used_prov, used_model = embed_texts(texts)
+        _atomic_write_json(emb_path, {"doc_id": rec["doc_id"], "provider": used_prov, "model": used_model, "vectors": vecs})
+        return vecs, used_prov, used_model
+
+
+def get_summaries(rec, secs, ai=False):
+    """Return (summary_items, info_dict) with optional cached LLM summaries and extractive fallback."""
+    if not ai:
+        return [
+            {"id": s["id"], "title": s["title"], "pages": s["pages"], "summary": s["summary"], "tokens": section_tokens(s)}
+            for s in secs
+        ], {"summary_type": "extractive"}
+
+    prov = detect_llm_provider()
+    if not prov:
+        return [
+            {"id": s["id"], "title": s["title"], "pages": s["pages"], "summary": s["summary"], "tokens": section_tokens(s)}
+            for s in secs
+        ], {
+            "summary_type": "extractive",
+            "note": "No LLM provider configured (set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OLLAMA_HOST); returned extractive summaries.",
+        }
+
+    model = llm_model_id(prov)
+    sum_path = _base_dir() / "summaries" / f"{rec['doc_id']}.json"
+    key = f"{prov}:{model}"
+    out = []
+    notes = []
+    with _doc_lock(str(sum_path)):
+        cache = json.loads(sum_path.read_text(encoding="utf-8")) if sum_path.exists() else {}
+        bucket = cache.setdefault(key, {})
+        dirty = False
+        for s in secs:
+            sid = s["id"]
+            if sid not in bucket:
+                if not s["content"].strip():
+                    bucket[sid] = s["summary"]
+                else:
+                    try:
+                        res = summarize_with_ai(s["title"], s["content"])
+                        bucket[sid] = res[0] if res else s["summary"]
+                        dirty = True
+                    except Exception as exc:
+                        notes.append(f"{sid}: AI summary failed ({exc}); used extractive fallback")
+                        out.append({"id": sid, "title": s["title"], "pages": s["pages"], "summary": s["summary"], "tokens": section_tokens(s)})
+                        continue
+            out.append({"id": sid, "title": s["title"], "pages": s["pages"], "summary": bucket[sid], "tokens": section_tokens(s)})
+        if dirty:
+            _atomic_write_json(sum_path, cache)
+    info = {"summary_type": "ai" if len(notes) < len(secs) or not secs else "extractive", "provider": prov, "model": model}
+    if notes:
+        info["notes"] = notes
+    return out, info
+
+
+def record_usage(tool, docs, payload):
+    """Record delivered tokens vs baseline full-document tokens in usage.json."""
+    delivered = payload_tokens(payload)
+    usage_path = _base_dir() / "usage.json"
+    with _doc_lock(str(usage_path)):
+        data = json.loads(usage_path.read_text(encoding="utf-8")) if usage_path.exists() else {
+            "total_calls": 0, "tokens_delivered": 0, "by_tool": {}, "by_doc": {},
+        }
+        data["total_calls"] += 1
+        data["tokens_delivered"] += delivered
+        t_entry = data["by_tool"].setdefault(tool, {"calls": 0, "tokens_delivered": 0})
+        t_entry["calls"] += 1
+        t_entry["tokens_delivered"] += delivered
+
+        seen_ids = set()
+        for rec in docs:
+            did = rec["doc_id"]
+            if did in seen_ids:
+                continue
+            seen_ids.add(did)
+            d_entry = data["by_doc"].setdefault(did, {
+                "name": rec["name"], "full_tokens": doc_total_tokens(rec), "calls": 0, "tokens_delivered": 0,
+            })
+            d_entry["full_tokens"] = doc_total_tokens(rec)
+            d_entry["calls"] += 1
+            d_entry["tokens_delivered"] += delivered
+
+        _atomic_write_json(usage_path, data)
+    return delivered
+
+
+def get_usage(doc_ref="", reset=False):
+    usage_path = _base_dir() / "usage.json"
+    with _doc_lock(str(usage_path)):
+        if reset:
+            if usage_path.exists():
+                usage_path.unlink()
+            return {"reset": True, "token_counter": token_counter_name(), "total_calls": 0,
+                    "baseline_full_tokens": 0, "tokens_delivered": 0, "tokens_saved": 0, "savings_percent": 0.0,
+                    "by_tool": {}, "by_doc": {}}
+        data = json.loads(usage_path.read_text(encoding="utf-8")) if usage_path.exists() else {
+            "total_calls": 0, "tokens_delivered": 0, "by_tool": {}, "by_doc": {},
+        }
+
+    if doc_ref:
+        rec = load(doc_ref)
+        did = rec["doc_id"]
+        entry = data["by_doc"].get(did, {"name": rec["name"], "full_tokens": doc_total_tokens(rec), "calls": 0, "tokens_delivered": 0})
+        full_t = entry["full_tokens"]
+        deliv_t = entry["tokens_delivered"]
+        saved = max(0, full_t - deliv_t) if entry["calls"] else 0
+        pct = round(100.0 * (full_t - deliv_t) / full_t, 1) if (full_t > 0 and entry["calls"]) else 0.0
+        return {"doc_id": did, "name": entry["name"], "token_counter": token_counter_name(),
+                "calls": entry["calls"], "baseline_full_tokens": full_t, "tokens_delivered": deliv_t,
+                "tokens_saved": saved, "savings_percent": pct}
+
+    baseline = sum(d["full_tokens"] for d in data["by_doc"].values())
+    delivered = data["tokens_delivered"]
+    saved = max(0, baseline - delivered) if data["total_calls"] else 0
+    pct = round(100.0 * (baseline - delivered) / baseline, 1) if (baseline > 0 and data["total_calls"]) else 0.0
+    return {"token_counter": token_counter_name(), "total_calls": data["total_calls"],
+            "baseline_full_tokens": baseline, "tokens_delivered": delivered,
+            "tokens_saved": saved, "savings_percent": pct,
+            "by_tool": data["by_tool"], "by_doc": data["by_doc"]}
 
 
 def load(ref):

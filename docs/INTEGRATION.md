@@ -312,7 +312,15 @@ Example Antigravity / remote client config:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DOC_EXTRACTOR_HOME` | `./storage` (repo) or `~/.cache/document-context-mcp` (installed) | Directory storing `extracted/*.json` cache files |
+| `DOC_EXTRACTOR_HOME` | `./storage` (repo) or `~/.cache/document-context-mcp` (installed) | Directory storing `extracted/`, `embeddings/`, `summaries/`, and `usage.json` |
+| `DOC_EMBEDDING_PROVIDER` | Auto (`openai`, `gemini`, `ollama`, else `local-ngram`) | Override embedding backend for `search_document` |
+| `DOC_EMBEDDING_MODEL` | Provider default (`text-embedding-3-small`, `text-embedding-004`, `nomic-embed-text`, `subword-hash-256`) | Override embedding model name |
+| `DOC_LLM_PROVIDER` | Auto (`openai`, `anthropic`, `gemini`, `ollama`, else disabled) | Override LLM backend for `get_document_summary(..., ai=True)` |
+| `DOC_LLM_MODEL` | Provider default (`gpt-4o-mini`, `claude-3-5-haiku-latest`, `gemini-2.5-flash`, `llama3.2`) | Override LLM summary model name |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` | — | Enables OpenAI or OpenAI-compatible embeddings and AI summaries |
+| `ANTHROPIC_API_KEY` | — | Enables Claude AI summaries |
+| `GEMINI_API_KEY` | — | Enables Gemini embeddings and AI summaries |
+| `OLLAMA_HOST` | — | Enables local Ollama embeddings and AI summaries (e.g., `http://127.0.0.1:11434`) |
 | `TESSERACT_CMD` | Auto-detected from `PATH` or standard Windows install folder | Explicit path to the `tesseract` binary |
 | `MCP_TRANSPORT` | `stdio` | Default transport (`stdio`, `streamable-http`, `sse`) |
 | `MCP_HOST` | `127.0.0.1` | Default HTTP/SSE bind host |

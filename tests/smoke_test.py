@@ -70,7 +70,7 @@ async def main():
                 await s.initialize()
                 tools = sorted(t.name for t in (await s.list_tools()).tools)
                 print("TOOLS:", tools)
-                assert len(tools) == 7
+                assert len(tools) == 8
 
                 async def call(name, args):
                     return await s.call_tool(name, args)
@@ -126,6 +126,10 @@ async def main():
                 listed = out(await call("list_documents", {}))
                 print("listed:", [d["name"] for d in listed["documents"]])
                 assert listed["count"] == 5
+
+                usage = out(await call("get_token_usage", {}))
+                print("usage  :", usage["baseline_full_tokens"], "->", usage["tokens_delivered"], f"saved={usage['tokens_saved']}")
+                assert usage["total_calls"] > 0 and usage["baseline_full_tokens"] > 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

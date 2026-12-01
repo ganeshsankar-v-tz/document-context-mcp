@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "mcp>=1.2,<2",
+    "httpx",
     "pymupdf",
     "python-docx",
     "openpyxl",
@@ -18,8 +19,11 @@ dependencies = [
     "pytesseract",
 ]
 
+[project.optional-dependencies]
+tokens = ["tiktoken"]
+
 [project.scripts]
 document-context-mcp = "server:main"
 
 [tool.setuptools]
-py-modules = ["server", "store", "extractors", "processing"]
+py-modules = ["server", "store", "extractors", "processing", "ai_features"]
