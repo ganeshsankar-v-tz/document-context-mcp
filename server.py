@@ -17,9 +17,9 @@ from processing import _query_tokens, compare, hybrid_search
 
 INSTRUCTIONS = (
     "Progressive document and image/screenshot reader: use 3 levels to save context tokens. "
-    "(1) Call extract_document(path) or extract_folder(folder) first to get section outlines, pages, image dimensions/colors, token counts, keywords, and notes. "
-    "(2) Use search_document / search_all_documents (mode='hybrid', 'semantic', or 'keyword') or get_document_summary (optional ai=True) to locate relevant sections. "
-    "(3) Call get_document_section or get_document_page only for needed parts (pass offset to paginate truncated results). "
+    "(1) Call extract_document(path), extract_folder(folder), or extract_inline(data, encoding='base64'|'text', filename=..., mime_type=...) for attached/pasted files first to get section outlines, pages, image dimensions/colors, token counts, and notes. "
+    "(2) Prefer search_document / search_all_documents (mode='hybrid', 'semantic', or 'keyword') to locate relevant sections; use get_document_summary (paginated via limit/offset, optional ai=True) for a brief overview. "
+    "(3) Call get_document_section, get_document_sections (batch multiple IDs), or get_document_page only for needed parts (pass offset to paginate truncated results). "
     "(4) For PNG/JPG/WEBP screenshots, UI images, diagrams, or scanned PDF pages, call inspect_image(target) to get structured metadata, dominant colors, OCR text with line bounding boxes, cropped regions, optional AI vision analysis, and MCP ImageContent directly. "
     "You can also read doc:// resources or use built-in prompts (analyze_document, inspect_screenshot, compare_versions, search_knowledge_base). "
     "Call get_token_usage() to inspect token savings vs loading full documents."
@@ -51,6 +51,7 @@ def _sec(rec, section_id):
 
 
 def _outline(rec, cached=None, notes=None):
+    kw_limit = 3 if len(rec["sections"]) > 20 else 5
     out = {
         "doc_id": rec["doc_id"],
         "filename": rec["name"],
@@ -64,7 +65,7 @@ def _outline(rec, cached=None, notes=None):
                 "title": s["title"],
                 "pages": s["pages"],
                 "tokens": store.section_tokens(s),
-                "keywords": s["keywords"][:5],
+                "keywords": s["keywords"][:kw_limit],
             }
             for s in rec["sections"]
         ],
@@ -74,6 +75,18 @@ def _outline(rec, cached=None, notes=None):
     meta = rec.get("metadata", {})
     if "width" in meta and "height" in meta:
         out["image"] = {k: meta[k] for k in ("width", "height", "aspect_ratio", "orientation", "format", "mode", "dominant_colors") if k in meta}
+    return out
+
+
+def _finalize_extract(tool_name, rec, cached, embed):
+    notes = list(rec["notes"])
+    if embed:
+        try:
+            store.get_embeddings(rec)
+        except Exception as exc:
+            notes.append(f"embedding precomputation failed ({exc})")
+    out = _outline(rec, cached=cached, notes=notes)
+    store.record_usage(tool_name, [rec], out)
     return out
 
 
@@ -127,22 +140,28 @@ def _search_records(records, query, top_k, mode, include_doc_fields=False):
 
 @mcp.tool(annotations=ToolAnnotations(title="Extract Document", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def extract_document(
-    path: Annotated[str, Field(description="Local file path or file:// URI (PDF, DOCX, XLSX, XLSM, PPTX, image, CSV, JSON, TXT, MD).")],
+    path: Annotated[str, Field(description="Local file path or file:// URI (PDF, DOCX, XLSX, XLSM, PPTX, image, CSV, JSON, TXT, MD; also supports ~/Downloads/... and extensionless files).")],
     force: Annotated[bool, Field(description="Re-extract even if already cached for the current file hash.")] = False,
     embed: Annotated[bool, Field(description="Precompute and cache section embeddings immediately for semantic search.")] = False,
 ) -> dict:
     """Extract a file (PDF, DOCX, XLSX, XLSM, PPTX, image, CSV, JSON, TXT, MD) once and cache it by file hash.
     Returns Level 1 metadata only: section names, pages, token counts, and keywords. Use the returned doc_id in other tools."""
     rec, cached = store.extract(path, force)
-    notes = list(rec["notes"])
-    if embed:
-        try:
-            store.get_embeddings(rec)
-        except Exception as exc:
-            notes.append(f"embedding precomputation failed ({exc})")
-    out = _outline(rec, cached=cached, notes=notes)
-    store.record_usage("extract_document", [rec], out)
-    return out
+    return _finalize_extract("extract_document", rec, cached, embed)
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Extract Inline Attachment", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def extract_inline(
+    data: Annotated[str, Field(description="Base64-encoded file bytes (or data:...;base64,... URI) when encoding='base64', or raw pasted text when encoding='text'.")],
+    encoding: Annotated[str, Field(description="Input encoding: 'base64' for attached binary/document files, or 'text' for raw pasted text/Markdown/JSON/CSV.")] = "base64",
+    filename: Annotated[str, Field(description="Optional original filename or extension hint (e.g. 'slides.pptx', 'spec.md').")] = "",
+    mime_type: Annotated[str, Field(description="Optional MIME type (e.g. 'application/pdf', 'application/vnd.openxmlformats-officedocument.presentationml.presentation').")] = "",
+    force: Annotated[bool, Field(description="Re-extract even if already cached for the content hash.")] = False,
+    embed: Annotated[bool, Field(description="Precompute and cache section embeddings immediately for semantic search.")] = False,
+) -> dict:
+    """Decode and extract a directly attached/pasted file (base64 bytes or inline text) without needing a pre-existing path on disk."""
+    rec, cached = store.extract_inline(data, encoding=encoding, filename=filename, mime_type=mime_type, force=force)
+    return _finalize_extract("extract_inline", rec, cached, embed)
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Extract Folder", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
@@ -203,14 +222,45 @@ def extract_folder(
 @mcp.tool(annotations=ToolAnnotations(title="Get Document Summary", **_RO.model_dump(exclude={"title"})))
 def get_document_summary(
     doc: Annotated[str, Field(description="Document ID (e.g. 'spec-1a2b3c4d'), cached filename, or local file path.")],
-    section_id: Annotated[str, Field(description="Optional section ID (e.g. 's1') or title; omit for all sections.")] = "",
+    section_id: Annotated[str, Field(description="Optional section ID (e.g. 's1') or title; omit for paginated summaries.")] = "",
     ai: Annotated[bool, Field(description="Use configured LLM provider for AI-written summaries (cached), falling back to extractive summaries if unconfigured.")] = False,
+    limit: Annotated[int, Field(description="Max sections per call when section_id is omitted (prevents token bloat on large docs).")] = 25,
+    offset: Annotated[int, Field(description="0-based section offset when paginating whole-document summaries.")] = 0,
+    max_chars: Annotated[int, Field(description="Soft character budget for whole-document summary text per call.")] = 4000,
 ) -> dict:
-    """Level 2 context: short summaries. Whole document, or one section if section_id is given."""
+    """Level 2 context: short summaries. One section if section_id is given, or paginated summaries capped by limit/max_chars."""
     rec = store.load(doc)
-    secs = [_sec(rec, section_id)] if section_id else rec["sections"]
-    items, info = store.get_summaries(rec, secs, ai=ai)
-    out = {"doc_id": rec["doc_id"], **info, "summaries": items}
+    if section_id:
+        items, info = store.get_summaries(rec, [_sec(rec, section_id)], ai=ai)
+        out = {"doc_id": rec["doc_id"], **info, "summaries": items}
+        store.record_usage("get_document_summary", [rec], out)
+        return out
+
+    if limit <= 0 or max_chars <= 0:
+        raise ValueError("limit and max_chars must be positive.")
+    if offset < 0:
+        raise ValueError("offset must be non-negative.")
+
+    all_secs = rec["sections"]
+    window = all_secs[offset:offset + limit]
+    items, info = store.get_summaries(rec, window, ai=ai)
+    kept, used = [], 0
+    for item in items:
+        slen = len(item["summary"])
+        if kept and used + slen > max_chars:
+            break
+        kept.append(item)
+        used += slen
+    has_more = (offset + len(kept)) < len(all_secs)
+    out = {
+        "doc_id": rec["doc_id"],
+        **info,
+        "total_sections": len(all_secs),
+        "offset": offset,
+        "truncated": has_more,
+        **({"next_offset": offset + len(kept)} if has_more else {}),
+        "summaries": kept,
+    }
     store.record_usage("get_document_summary", [rec], out)
     return out
 
@@ -270,6 +320,38 @@ def get_document_section(
     out = {"doc_id": rec["doc_id"], "id": s["id"], "title": s["title"], "pages": s["pages"], "content": text,
            "offset": offset, "truncated": cut, "total_chars": s["chars"]}
     store.record_usage("get_document_section", [rec], out)
+    return out
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Get Multiple Document Sections", **_RO.model_dump(exclude={"title"})))
+def get_document_sections(
+    doc: Annotated[str, Field(description="Document ID, cached filename, or local file path.")],
+    section_ids: Annotated[list[str], Field(description="List of section IDs (e.g. ['s4', 's6']) or titles to fetch in one call.")],
+    max_chars: Annotated[int, Field(description="Total character budget shared across all requested sections.")] = 6000,
+) -> dict:
+    """Level 3 batch context: fetch multiple sections in a single call within a shared max_chars budget."""
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive.")
+    if not section_ids:
+        raise ValueError("section_ids must not be empty.")
+    rec = store.load(doc)
+    remaining = max_chars
+    items = []
+    truncated = False
+    for sid in section_ids:
+        if remaining <= 0:
+            truncated = True
+            break
+        s = _sec(rec, sid)
+        text, cut = _clip(s["content"], remaining, 0)
+        remaining -= len(text)
+        if cut:
+            truncated = True
+        items.append({"id": s["id"], "title": s["title"], "pages": s["pages"], "content": text,
+                      "truncated": cut, "total_chars": s["chars"]})
+    out = {"doc_id": rec["doc_id"], "sections": items, "truncated": truncated,
+           "returned_chars": max_chars - remaining}
+    store.record_usage("get_document_sections", [rec], out)
     return out
 
 

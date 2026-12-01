@@ -795,7 +795,7 @@ class StoreAndServerTests(unittest.TestCase):
                     init = await s.initialize()
                     self.assertTrue(init.instructions and "extract_document" in init.instructions)
                     tools = (await s.list_tools()).tools
-                    self.assertEqual(len(tools), 11)
+                    self.assertEqual(len(tools), 13)
                     for t in tools:
                         self.assertIsNotNone(t.annotations, f"Missing annotations on {t.name}")
                         self.assertFalse(t.annotations.destructiveHint)
@@ -840,7 +840,7 @@ class StoreAndServerTests(unittest.TestCase):
                     async with ClientSession(r, w) as s:
                         await s.initialize()
                         tools = sorted(t.name for t in (await s.list_tools()).tools)
-                        self.assertEqual(len(tools), 11)
+                        self.assertEqual(len(tools), 13)
                         listed = json.loads((await s.call_tool("list_documents", {})).content[0].text)
                         self.assertEqual(listed, {"count": 0, "documents": []})
 
@@ -1528,6 +1528,116 @@ class AiFeaturesTests(unittest.TestCase):
                         self.assertEqual((decoded.width, decoded.height), (320, 640))
 
         asyncio.run(run_img())
+
+    def test_extract_inline_base64_text_mime_and_extensionless_magic(self):
+        import docx
+        import pymupdf
+        from pptx import Presentation
+
+        # 1. Base64 PPTX with NO filename and NO mime_type -> sniffed via zip entries
+        prs = Presentation()
+        s = prs.slides.add_slide(prs.slide_layouts[1])
+        s.shapes.title.text = "MCP Deck"
+        s.placeholders[1].text = "Monorepo governance rules."
+        pptx_buf = io.BytesIO()
+        prs.save(pptx_buf)
+        res_pptx = server.extract_inline(base64.b64encode(pptx_buf.getvalue()).decode("ascii"))
+        self.assertEqual(res_pptx["type"], "pptx")
+        self.assertEqual(res_pptx["sections"][0]["title"], "Slide 1: MCP Deck")
+
+        # 2. Data URI PDF -> sniffed & inspectable by page
+        pdf_path = self.tmp / "src.pdf"
+        with pymupdf.open() as d:
+            p = d.new_page()
+            p.insert_text((72, 72), "1 Inline PDF", fontsize=16)
+            p.insert_text((72, 100), "Decoded directly from base64.", fontsize=11)
+            d.save(pdf_path)
+        data_uri = "data:application/pdf;base64," + base64.b64encode(pdf_path.read_bytes()).decode("ascii")
+        res_pdf = server.extract_inline(data_uri, filename="deck_attachment")
+        self.assertEqual(res_pdf["type"], "pdf")
+        self.assertIn("Decoded directly from base64.", server.get_document_page(res_pdf["doc_id"], 1)["content"])
+
+        # 3. Inline text Markdown & JSON
+        res_md = server.extract_inline("# Topic\nAttached markdown notes.", encoding="text", filename="notes.md")
+        self.assertEqual(res_md["type"], "md")
+        self.assertEqual(res_md["sections"][0]["title"], "Topic")
+
+        res_json = server.extract_inline('{"service": "auth", "ttl": 300}', encoding="text")
+        self.assertEqual(res_json["type"], "json")
+
+        # 4. Extensionless DOCX file on disk (like UI media uploads)
+        d_doc = docx.Document()
+        d_doc.add_heading("Design Tokens", 1)
+        d_doc.add_paragraph("Primary brand teal.")
+        blob_path = self.tmp / "media_1796117778362"
+        d_doc.save(blob_path)
+        res_blob = server.extract_document(str(blob_path))
+        self.assertEqual(res_blob["type"], "docx")
+        self.assertEqual(res_blob["sections"][0]["title"], "Design Tokens")
+
+        with self.assertRaises(ValueError):
+            server.extract_inline("!!!not-base64!!!", encoding="base64")
+        with self.assertRaises(ValueError):
+            server.extract_inline("abc", encoding="hex")
+
+    def test_path_home_fallback_and_extension_alias(self):
+        import docx
+
+        fake_home = self.tmp / "fake_home"
+        dl = fake_home / "Downloads"
+        dl.mkdir(parents=True)
+        real_docx = dl / "SMS Design Spec.docx"
+        d = docx.Document()
+        d.add_heading("Palette", 1)
+        d.add_paragraph("Brand color tokens.")
+        d.save(real_docx)
+
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            # Relative path under ~/Downloads with .word typo resolves cleanly to .docx
+            res = server.extract_document(r"Downloads\SMS Design Spec.word")
+        self.assertEqual(res["filename"], "SMS Design Spec.docx")
+        self.assertEqual(res["sections"][0]["title"], "Palette")
+
+    def test_summary_pagination_compact_outline_and_batch_sections(self):
+        # 85-section document (similar to large specs)
+        md_path = self.tmp / "big_spec.md"
+        md_text = "\n\n".join(
+            f"# Section {i}\n" + ("Design rule description sentence with tokens and guidelines. " * 4)
+            for i in range(1, 86)
+        )
+        md_path.write_text(md_text, encoding="utf-8")
+
+        ex = server.extract_document(str(md_path))
+        did = ex["doc_id"]
+        self.assertEqual(len(ex["sections"]), 85)
+        self.assertTrue(all(len(s["keywords"]) <= 3 for s in ex["sections"]))
+
+        # Default summary call caps tokens/sections instead of dumping all 85 sections
+        s_page1 = server.get_document_summary(did)
+        self.assertTrue(s_page1["truncated"])
+        self.assertEqual(s_page1["total_sections"], 85)
+        self.assertEqual(s_page1["offset"], 0)
+        self.assertLessEqual(len(s_page1["summaries"]), 25)
+
+        s_page2 = server.get_document_summary(did, offset=s_page1["next_offset"], limit=10)
+        self.assertEqual(s_page2["summaries"][0]["id"], f"s{s_page1['next_offset'] + 1}")
+
+        # Batch fetch multiple sections in a single round-trip
+        batch = server.get_document_sections(did, ["s1", "s42", "s85"], max_chars=5000)
+        self.assertEqual([x["id"] for x in batch["sections"]], ["s1", "s42", "s85"])
+        self.assertFalse(batch["truncated"])
+
+        batch_tight = server.get_document_sections(did, ["s1", "s2", "s3"], max_chars=120)
+        self.assertTrue(batch_tight["truncated"])
+        self.assertLessEqual(batch_tight["returned_chars"], 120)
+
+        # Efficiency tip appears when delivered tokens exceed doc baseline
+        small_md = self.tmp / "tiny.md"
+        small_md.write_text("# Tiny\nOne line.", encoding="utf-8")
+        small_id = server.extract_document(str(small_md))["doc_id"]
+        server.get_document_summary(small_id)
+        usage_tiny = server.get_token_usage(doc=small_id)
+        self.assertIn("efficiency_tip", usage_tiny)
 
 
 if __name__ == "__main__":

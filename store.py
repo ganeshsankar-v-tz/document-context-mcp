@@ -1,4 +1,6 @@
 """Hash-based cache: extract once, reuse until the file changes."""
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -21,7 +23,7 @@ from ai_features import (
     summarize_with_ai,
     token_counter_name,
 )
-from extractors import HANDLERS, extract_file
+from extractors import EXT_ALIASES, HANDLERS, extract_file, sniff_extension
 from processing import sectionize
 
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache", "storage"}
@@ -82,7 +84,18 @@ def _resolve_path(raw):
         s = urllib.request.url2pathname(parsed.path)
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             s = f"//{parsed.netloc}{s}"
-    return Path(s).expanduser().resolve()
+    p = Path(s).expanduser()
+    candidates = [p]
+    if not p.is_absolute():
+        candidates.append(Path.home() / p)
+    for cand in list(candidates):
+        alias = EXT_ALIASES.get(cand.suffix.lower())
+        if alias:
+            candidates.append(cand.with_suffix(alias))
+    for cand in candidates:
+        if cand.exists():
+            return cand.resolve()
+    return p.resolve()
 
 
 def _sha256(path):
@@ -127,6 +140,48 @@ def extract(path, force=False):
                "sections": sections, "extracted_at": int(time.time())}
         _atomic_write_json(cache, rec)
         return rec, False
+
+
+def extract_inline(data, encoding="base64", filename="", mime_type="", force=False):
+    """Decode base64 or inline text attachment, stage by SHA-256, and extract/cache it."""
+    if not data or not str(data).strip():
+        raise ValueError("Inline data must not be empty.")
+    enc = (encoding or "base64").strip().lower()
+    if enc == "base64":
+        raw_str = str(data).strip()
+        if raw_str.startswith("data:") and "," in raw_str:
+            header, raw_str = raw_str.split(",", 1)
+            if not mime_type and ";" in header:
+                mime_type = header[5:].split(";", 1)[0].strip()
+        try:
+            raw_bytes = base64.b64decode(raw_str, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"Invalid base64 payload: {exc}") from exc
+    elif enc in ("text", "utf-8", "utf8"):
+        raw_bytes = str(data).encode("utf-8")
+    else:
+        raise ValueError("encoding must be 'base64' or 'text'.")
+
+    ext = sniff_extension(raw_bytes, filename=filename, mime_type=mime_type)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    raw_name = Path(filename).name if filename else f"attachment{ext}"
+    stem = Path(raw_name).stem or "attachment"
+    clean_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem).strip() or "attachment"
+    staged_dir = _base_dir() / "uploads" / digest[:12]
+    staged_path = staged_dir / f"{clean_stem}{ext}"
+    with _doc_lock(str(staged_path)):
+        if not staged_path.exists():
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=staged_dir, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw_bytes)
+                os.replace(tmp_name, staged_path)
+            except Exception:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+    return extract(staged_path, force=force)
 
 
 def get_embeddings(rec):
@@ -252,18 +307,24 @@ def get_usage(doc_ref="", reset=False):
         deliv_t = entry["tokens_delivered"]
         saved = max(0, full_t - deliv_t) if entry["calls"] else 0
         pct = round(100.0 * (full_t - deliv_t) / full_t, 1) if (full_t > 0 and entry["calls"]) else 0.0
-        return {"doc_id": did, "name": entry["name"], "token_counter": token_counter_name(),
-                "calls": entry["calls"], "baseline_full_tokens": full_t, "tokens_delivered": deliv_t,
-                "tokens_saved": saved, "savings_percent": pct}
+        out = {"doc_id": did, "name": entry["name"], "token_counter": token_counter_name(),
+               "calls": entry["calls"], "baseline_full_tokens": full_t, "tokens_delivered": deliv_t,
+               "tokens_saved": saved, "savings_percent": pct}
+        if pct < 0:
+            out["efficiency_tip"] = "Delivered tokens exceeded document size. Use search_document + get_document_section(s) for targeted lookups instead of summarizing all sections."
+        return out
 
     baseline = sum(d["full_tokens"] for d in data["by_doc"].values())
     delivered = data["tokens_delivered"]
     saved = max(0, baseline - delivered) if data["total_calls"] else 0
     pct = round(100.0 * (baseline - delivered) / baseline, 1) if (baseline > 0 and data["total_calls"]) else 0.0
-    return {"token_counter": token_counter_name(), "total_calls": data["total_calls"],
-            "baseline_full_tokens": baseline, "tokens_delivered": delivered,
-            "tokens_saved": saved, "savings_percent": pct,
-            "by_tool": data["by_tool"], "by_doc": data["by_doc"]}
+    out = {"token_counter": token_counter_name(), "total_calls": data["total_calls"],
+           "baseline_full_tokens": baseline, "tokens_delivered": delivered,
+           "tokens_saved": saved, "savings_percent": pct,
+           "by_tool": data["by_tool"], "by_doc": data["by_doc"]}
+    if pct < 0:
+        out["efficiency_tip"] = "Delivered tokens exceeded document size. Use search_document + get_document_section(s) for targeted lookups instead of summarizing all sections."
+    return out
 
 
 def load(ref):

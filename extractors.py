@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -500,7 +501,7 @@ def _json(path):
 
 def _text(path):
     raw = Path(path).read_text(encoding="utf-8", errors="replace")
-    md = Path(path).suffix.lower() == ".md"
+    md = Path(path).suffix.lower() in (".md", ".markdown")
     blocks, fence = [], False
     for ln in raw.splitlines():
         if ln.strip().startswith("```"):
@@ -517,10 +518,98 @@ HANDLERS = {".pdf": _pdf, ".docx": _docx, ".xlsx": _xlsx, ".xlsm": _xlsx, ".pptx
             ".json": _json, ".txt": _text, ".md": _text,
             **{e: _image for e in (".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".tif", ".webp")}}
 
+EXT_ALIASES = {".word": ".docx", ".excel": ".xlsx", ".ppt": ".pptx", ".markdown": ".md"}
+
+MIME_TO_EXT = {
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-excel.sheet.macroenabled.12": ".xlsm",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "text/csv": ".csv",
+    "application/csv": ".csv",
+    "application/json": ".json",
+    "text/json": ".json",
+    "text/markdown": ".md",
+    "text/x-markdown": ".md",
+    "text/plain": ".txt",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+}
+
+
+def sniff_extension(raw_bytes=b"", filename="", mime_type="", path=None):
+    """Infer a supported extension from filename, MIME type, or file magic bytes."""
+    ext = Path(filename).suffix.lower() if filename else ""
+    if ext in HANDLERS:
+        return ext
+    if ext in EXT_ALIASES:
+        return EXT_ALIASES[ext]
+    if mime_type:
+        base_mime = mime_type.split(";")[0].strip().lower()
+        if base_mime in MIME_TO_EXT:
+            return MIME_TO_EXT[base_mime]
+    if ext:
+        raise ValueError(f"Unsupported file type '{ext}'. Supported: {', '.join(sorted(HANDLERS))}")
+
+    head = raw_bytes[:4096]
+    if not head and path is not None:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+
+    if head.startswith(b"%PDF-"):
+        return ".pdf"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(head) >= 12 and head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return ".webp"
+    if head.startswith(b"BM"):
+        return ".bmp"
+    if head.startswith((b"II*\x00", b"MM\x00*")):
+        return ".tiff"
+    if head.startswith(b"PK\x03\x04"):
+        try:
+            zf_src = path if path is not None else io.BytesIO(raw_bytes)
+            with zipfile.ZipFile(zf_src) as zf:
+                names = zf.namelist()
+            if any(n.startswith("word/") for n in names):
+                return ".docx"
+            if any(n.startswith("xl/") for n in names):
+                return ".xlsx"
+            if any(n.startswith("ppt/") for n in names):
+                return ".pptx"
+        except Exception:
+            pass
+
+    sample = raw_bytes if raw_bytes else head
+    if not sample and path is not None:
+        sample = Path(path).read_bytes()[:65536]
+    try:
+        txt = sample.decode("utf-8-sig").strip()
+        if txt.startswith(("{", "[")):
+            try:
+                json.loads(txt)
+                return ".json"
+            except Exception:
+                pass
+        return ".txt"
+    except UnicodeDecodeError:
+        raise ValueError("Unable to detect supported document or image format from content.")
+
 
 def extract_file(path):
-    ext = Path(path).suffix.lower()
-    if ext not in HANDLERS:
+    p = Path(path)
+    ext = p.suffix.lower()
+    if not ext:
+        ext = sniff_extension(path=p)
+    elif ext in EXT_ALIASES:
+        ext = EXT_ALIASES[ext]
+    elif ext not in HANDLERS:
         raise ValueError(f"Unsupported file type '{ext}'. Supported: {', '.join(sorted(HANDLERS))}")
     with contextlib.redirect_stdout(sys.stderr):
         out = HANDLERS[ext](str(path))

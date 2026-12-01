@@ -1,5 +1,6 @@
 """Creates sample files, then calls the MCP server over stdio like a coding agent would."""
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -74,7 +75,7 @@ async def main():
                 await s.initialize()
                 tools = sorted(t.name for t in (await s.list_tools()).tools)
                 print("TOOLS:", tools)
-                assert len(tools) == 11
+                assert len(tools) == 13
 
                 async def call(name, args):
                     return await s.call_tool(name, args)
@@ -140,6 +141,15 @@ async def main():
                 img_meta = json.loads(img_res.content[0].text)
                 print("image  :", img_meta["width"], "x", img_meta["height"], img_meta["dominant_colors"], img_res.content[1].mimeType)
                 assert img_meta["width"] == 240 and img_meta["image_returned"] is True
+
+                b64_pptx = base64.b64encode((tmp / "deck.pptx").read_bytes()).decode("ascii")
+                inl = out(await call("extract_inline", {"data": b64_pptx, "encoding": "base64", "filename": "deck.pptx"}))
+                print("inline :", inl["doc_id"], inl["type"], inl["cached"])
+                assert inl["type"] == "pptx" and inl["cached"] is True
+
+                batch_secs = out(await call("get_document_sections", {"doc": did, "section_ids": ["s1", "s2"]}))
+                print("batch  :", [x["id"] for x in batch_secs["sections"]])
+                assert len(batch_secs["sections"]) == 2
 
                 usage = out(await call("get_token_usage", {}))
                 print("usage  :", usage["baseline_full_tokens"], "->", usage["tokens_delivered"], f"saved={usage['tokens_saved']}")

@@ -89,12 +89,14 @@ CLI options: `--transport {stdio,streamable-http,sse}`, `--host`, `--port`, `--p
 
 | Tool | Level | Purpose | Key Parameters |
 |---|---|---|---|
-| `extract_document` | 1 | Extract + cache by SHA-256 hash; return section outline, pages, token counts, keywords, notes | `path` (path or `file://` URI), `force=False`, `embed=False` |
+| `extract_document` | 1 | Extract + cache by SHA-256 hash; return section outline, pages, token counts, keywords, notes | `path` (path, `file://` URI, `~/...`, or extensionless file), `force=False`, `embed=False` |
+| `extract_inline` | 1 | Decode & extract directly attached/pasted base64 bytes or inline text | `data`, `encoding="base64"`, `filename=""`, `mime_type=""`, `force=False`, `embed=False` |
 | `extract_folder` | 1 | Batch-extract supported files in a directory for multi-doc workflows | `folder`, `recursive=True`, `extensions=[]`, `force=False`, `embed=False`, `max_files=100` |
-| `get_document_summary` | 2 | Extractive or cached AI-written section summaries | `doc`, `section_id=""`, `ai=False` |
+| `get_document_summary` | 2 | Extractive or cached AI-written section summaries (paginated) | `doc`, `section_id=""`, `ai=False`, `limit=25`, `offset=0`, `max_chars=4000` |
 | `search_document` | 2 | Hybrid BM25 + embedding search (`hybrid`, `semantic`, `keyword`) | `doc`, `query`, `top_k=5`, `mode="hybrid"` |
 | `search_all_documents` | 2 | Global BM25 + embedding search across all (or selected) cached docs | `query`, `docs=[]`, `top_k=10`, `mode="hybrid"` |
 | `get_document_section` | 3 | Full text of one section (by ID or title), paginated | `doc`, `section_id`, `max_chars=6000`, `offset=0` |
+| `get_document_sections` | 3 | Batch-fetch multiple sections in one call within a shared budget | `doc`, `section_ids`, `max_chars=6000` |
 | `get_document_page` | 3 | Text of one page / slide / sheet (1-based), paginated | `doc`, `page`, `max_chars=6000`, `offset=0` |
 | `inspect_image` | 3 | Inspect screenshot/image/PDF page: dimensions, dominant colors, OCR text + bounds, optional AI vision, and MCP `ImageContent` | `target`, `page=1`, `prompt=""`, `crop=""`, `max_dim=1280`, `include_image=True`, `ai_vision=False` |
 | `compare_documents` | — | Added, removed, and changed sections with line diffs | `doc_a`, `doc_b` |
