@@ -1,0 +1,7 @@
+mcp>=1.2,<2
+pymupdf
+python-docx
+openpyxl
+python-pptx
+pillow
+pytesseract   # optional: needs the Tesseract binary installed for OCR
