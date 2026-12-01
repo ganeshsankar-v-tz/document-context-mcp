@@ -1594,7 +1594,7 @@ class AiFeaturesTests(unittest.TestCase):
 
         with mock.patch("pathlib.Path.home", return_value=fake_home):
             # Relative path under ~/Downloads with .word typo resolves cleanly to .docx
-            res = server.extract_document(r"Downloads\SMS Design Spec.word")
+            res = server.extract_document(os.path.join("Downloads", "SMS Design Spec.word"))
         self.assertEqual(res["filename"], "SMS Design Spec.docx")
         self.assertEqual(res["sections"][0]["title"], "Palette")
 
